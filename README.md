@@ -90,7 +90,7 @@ DORY2_MODEL_DIR=/path/to/dory-2.0-DL-OBLITERATED-FITQ ./metal/scripts/serve-dory
 To export a PyTorch Router v2 checkpoint to `.d2rt` for the Metal runtime:
 
 ```bash
-python3 metal/scripts/export_router_v2_d2rt.py --input router_v2.pt --output router_v2.d2rt --dtype fp16
+python3 metal/scripts/export_router_v2_d2rt.py --input router_v2.pt --output router.d2rt --dtype fp16
 ```
 
 ### NVIDIA CUDA (`cuda/`)
