@@ -862,6 +862,74 @@ static void test_multi_lora_spec_and_kv_namespace(void) {
     printf("PASS: multi-LoRA spec parser & KV pool per-adapter namespace isolation\n");
 }
 
+static void test_mixed_depth_kv_radix_isolation(void) {
+    dory2_kv_pool_cfg_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.max_slots = 8u;
+    cfg.n_phys_blocks = 64u;
+    cfg.block_tokens = 16u;
+    cfg.loops = 4u;
+    cfg.kv_mode = DORY2_KV_LAST_LOOP;
+    cfg.kv_quant = DORY2_KV_Q4_0;
+    cfg.model_compat_hash = UINT64_C(0xCAFEBABE12345678);
+    dory2_kv_pool_t *pool = NULL;
+    CHECK(dory2_kv_pool_init(&pool, &cfg) == DORY2_OK);
+
+    dory2_token_t toks[48];
+    for (uint32_t i = 0u; i < 48u; ++i) toks[i] = 1000 + (dory2_token_t)i;
+
+    const uint64_t ns_k1 = UINT64_C(1) * UINT64_C(0x9E3779B97F4A7C15);
+    const uint64_t ns_k2 = UINT64_C(2) * UINT64_C(0x9E3779B97F4A7C15);
+    const uint64_t ns_k4 = UINT64_C(4) * UINT64_C(0x9E3779B97F4A7C15);
+
+    /* Slot 0 commits shared prefix P at k=4 */
+    dory2_kv_pool_set_slot_namespace(pool, 0u, ns_k4);
+    CHECK(dory2_kv_pool_alloc_range(pool, 0u, 0, 48u) == DORY2_OK);
+    CHECK(dory2_kv_pool_commit_tokens(pool, 0u, toks, 0, 48u) == DORY2_OK);
+    uint32_t nb0 = 0u;
+    const uint32_t *b0 = dory2_kv_pool_slot_blocks(pool, 0u, &nb0);
+    CHECK(nb0 == 3u);
+    uint32_t k4_blk0 = b0[0];
+
+    /* Slot 1 simulates a dynamically routed turn: starts at default k=4, resolves to k=1 BEFORE commit */
+    dory2_kv_pool_set_slot_namespace(pool, 1u, ns_k4);
+    CHECK(dory2_kv_pool_alloc_range(pool, 1u, 0, 48u) == DORY2_OK);
+    dory2_kv_pool_set_slot_namespace(pool, 1u, ns_k1);
+    CHECK(dory2_kv_pool_commit_tokens(pool, 1u, toks, 0, 48u) == DORY2_OK);
+    uint32_t nb1 = 0u;
+    const uint32_t *b1 = dory2_kv_pool_slot_blocks(pool, 1u, &nb1);
+    CHECK(nb1 == 3u && b1[0] != k4_blk0);
+    uint32_t k1_blk0 = b1[0];
+
+    /* Release slots 0 and 1 so blocks stay L1-cached in radix */
+    dory2_kv_pool_release_slot(pool, 0u);
+    dory2_kv_pool_release_slot(pool, 1u);
+
+    /* Slot 2 at k=4 MUST match k4_blk0 and NEVER be poisoned by k=1's commit */
+    dory2_kv_match_t m;
+    dory2_kv_pool_set_slot_namespace(pool, 2u, ns_k4);
+    CHECK(dory2_kv_pool_match_prefix(pool, 2u, toks, 48u, &m) == DORY2_OK);
+    uint32_t nb2 = 0u;
+    const uint32_t *b2 = dory2_kv_pool_slot_blocks(pool, 2u, &nb2);
+    CHECK(m.matched_tokens == 48u && nb2 == 3u && b2[0] == k4_blk0);
+
+    /* Slot 3 at k=1 MUST match k1_blk0 */
+    dory2_kv_pool_set_slot_namespace(pool, 3u, ns_k1);
+    CHECK(dory2_kv_pool_match_prefix(pool, 3u, toks, 48u, &m) == DORY2_OK);
+    uint32_t nb3 = 0u;
+    const uint32_t *b3 = dory2_kv_pool_slot_blocks(pool, 3u, &nb3);
+    CHECK(m.matched_tokens == 48u && nb3 == 3u && b3[0] == k1_blk0);
+
+    /* Slot 4 at k=2 MUST miss (0 matched tokens) */
+    dory2_kv_pool_set_slot_namespace(pool, 4u, ns_k2);
+    CHECK(dory2_kv_pool_match_prefix(pool, 4u, toks, 48u, &m) == DORY2_OK);
+    CHECK(m.matched_tokens == 0u);
+
+    dory2_kv_pool_destroy(pool);
+    printf("PASS: mixed-depth (k=1/2/4) KV radix namespace isolation\n");
+}
+
+
 int main(void) {
     test_safetensors_roundtrip();
     test_quant_and_fwht_orthonormality();
@@ -873,6 +941,7 @@ int main(void) {
     test_utf8_stream_holdback();
     test_lora_offline_nope_guard_cpu();
     test_multi_lora_spec_and_kv_namespace();
+    test_mixed_depth_kv_radix_isolation();
     printf("ALL test_metal_cpu PASSED\n");
     return 0;
 }

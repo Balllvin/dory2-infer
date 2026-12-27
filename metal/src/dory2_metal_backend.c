@@ -1310,6 +1310,10 @@ static uint64_t lora_ns_hash(const dory2_mac_backend_t *b, int32_t lora_id) {
     return 0u;
 }
 
+static uint64_t slot_ns_hash(const dory2_mac_backend_t *b, int32_t lora_id, uint32_t loops) {
+    return lora_ns_hash(b, lora_id) ^ ((uint64_t)loops * UINT64_C(0x9E3779B97F4A7C15));
+}
+
 static void enc_lora_delta_off(dory2_mac_backend_t *b, dory2_metal_enc_t *enc,
                                const d2_wview_t *w, int32_t lora_id, dory2_metal_buf_t *x_f16, size_t x_off,
                                dory2_metal_buf_t *y, uint32_t M, uint32_t N, uint32_t K, bool out_f16) {
@@ -4094,7 +4098,7 @@ static void sf_release_and_wake(dory2_mac_backend_t *b, d2_batch_slot_t *slots, 
         fw->sf_idx = -1;
         fw->prefilling = true;
         if (saved_ok && !b->offloaded) {
-            dory2_kv_pool_set_slot_namespace(b->kv_pool, fw->slot_id, lora_ns_hash(b, fw->lora_id));
+            dory2_kv_pool_set_slot_namespace(b->kv_pool, fw->slot_id, slot_ns_hash(b, fw->lora_id, fw->loops));
             uint32_t restored = prefix_snap_restore(b, fw->slot_id, fw->sr->req->prompt_toks, fw->prompt_len, fw->loops, fw->lora_id);
             if (restored >= slen && restored < fw->prompt_len) {
                 if (dory2_kv_pool_alloc_range(b->kv_pool, fw->slot_id, (dory2_pos_t)restored, fw->prompt_len - restored) == DORY2_OK) {
@@ -4229,7 +4233,7 @@ static void *sched_worker_main(void *arg) {
             if (b->offloaded) {
                 st = DORY2_ERR_OFFLOADED;
             } else {
-                dory2_kv_pool_set_slot_namespace(b->kv_pool, free_sid, lora_ns_hash(b, sl->lora_id));
+                dory2_kv_pool_set_slot_namespace(b->kv_pool, free_sid, slot_ns_hash(b, sl->lora_id, sl->loops));
                 uint32_t restored = allow_cache
                                   ? prefix_snap_restore(b, free_sid, sr->req->prompt_toks, sl->prompt_len, sl->loops, sl->lora_id)
                                   : 0u;
@@ -4359,6 +4363,7 @@ static void *sched_worker_main(void *arg) {
                         sl->router_pin_reason = (uint32_t)hook.decision.pin_reason;
                         sl->router_ms = hook.decision.router_ms;
                         sl->needs_route = false;
+                        dory2_kv_pool_set_slot_namespace(b->kv_pool, sl->slot_id, slot_ns_hash(b, sl->lora_id, sl->loops));
                         (void)dory2_kv_pool_commit_tokens(b->kv_pool, sl->slot_id, sl->sr->req->prompt_toks, 0, ch);
                     }
                 } else {
@@ -4410,6 +4415,7 @@ static void *sched_worker_main(void *arg) {
                                 sl->router_pin_reason = (uint32_t)rdec.pin_reason;
                                 sl->router_ms = rt_ms_acc;
                                 sl->needs_route = false;
+                                dory2_kv_pool_set_slot_namespace(b->kv_pool, sl->slot_id, slot_ns_hash(b, sl->lora_id, sl->loops));
                             }
                         }
                         done = 0u;
@@ -5120,7 +5126,7 @@ dory2_status_t dory2_mac_forward_logits(dory2_mac_backend_t *b, const dory2_toke
     pthread_mutex_lock(&b->mu);
     if (b->offloaded) { pthread_mutex_unlock(&b->mu); return DORY2_ERR_OFFLOADED; }
     if (reset_state) {
-        dory2_kv_pool_set_slot_namespace(b->kv_pool, 0u, lora_ns_hash(b, b->default_lora_id));
+        dory2_kv_pool_set_slot_namespace(b->kv_pool, 0u, slot_ns_hash(b, b->default_lora_id, loops));
         dory2_kv_pool_release_slot(b->kv_pool, 0u);
         reset_gdp_slot(b, 0u);
     }
@@ -5214,7 +5220,7 @@ static dory2_status_t op_generate(void *ctx, const dory2_gen_request_t *req,
                         ? (((uint32_t)req->prompt_len - 1u) & ~(b->cfg.block_tokens - 1u)) : 0u);
     bool allow_cache = (!req->no_cache_prompt && snap_len >= 128u && b->cfg.spec_method == DORY2_SPEC_NONE &&
                         (!want_dyn || dyn_hard_pinned));
-    dory2_kv_pool_set_slot_namespace(b->kv_pool, 0u, lora_ns_hash(b, lora_id));
+    dory2_kv_pool_set_slot_namespace(b->kv_pool, 0u, slot_ns_hash(b, lora_id, loops));
     uint32_t restored = allow_cache
                       ? prefix_snap_restore(b, 0u, req->prompt_toks, (uint32_t)req->prompt_len, loops, lora_id)
                       : 0u;
@@ -5255,6 +5261,7 @@ static dory2_status_t op_generate(void *ctx, const dory2_gen_request_t *req,
             dyn_dec = hook.decision;
             loops = dyn_dec.k_turn;
             slot_use_loop_draft = dyn_dec.use_loop_draft;
+            dory2_kv_pool_set_slot_namespace(b->kv_pool, 0u, slot_ns_hash(b, lora_id, loops));
             (void)dory2_kv_pool_commit_tokens(b->kv_pool, 0u, req->prompt_toks, 0, ch);
             if (slot_use_loop_draft) {
                 st = run_forward_chunk(b, req->prompt_toks, ch, 0, dyn_dec.draft_loops, lora_id,
@@ -5311,6 +5318,7 @@ static dory2_status_t op_generate(void *ctx, const dory2_gen_request_t *req,
             dyn_dec.router_ms = rt_ms_acc;
             loops = dyn_dec.k_turn;
             slot_use_loop_draft = dyn_dec.use_loop_draft;
+            dory2_kv_pool_set_slot_namespace(b->kv_pool, 0u, slot_ns_hash(b, lora_id, loops));
 
             done = 0u;
             while (done < req->prompt_len) {
@@ -5827,7 +5835,7 @@ dory2_status_t dory2_mac_generate_batch(dory2_mac_backend_t *b, const dory2_gen_
         sl->hist = (dory2_token_t *)malloc((size_t)b->max_ctx * sizeof(dory2_token_t));
         if (!sl->hist) { st = DORY2_ERR_NOMEM; goto cleanup; }
 
-        dory2_kv_pool_set_slot_namespace(b->kv_pool, sl->slot_id, lora_ns_hash(b, sl->lora_id));
+        dory2_kv_pool_set_slot_namespace(b->kv_pool, sl->slot_id, slot_ns_hash(b, sl->lora_id, sl->loops));
         dory2_kv_pool_release_slot(b->kv_pool, sl->slot_id);
         reset_gdp_slot(b, sl->slot_id);
         st = dory2_kv_pool_alloc_range(b->kv_pool, sl->slot_id, 0, (uint32_t)reqs[i].prompt_len);
@@ -5866,6 +5874,7 @@ dory2_status_t dory2_mac_generate_batch(dory2_mac_backend_t *b, const dory2_gen_
             sl->router_score = hook.decision.s_prompt;
             sl->router_pin_reason = (uint32_t)hook.decision.pin_reason;
             sl->router_ms = hook.decision.router_ms;
+            dory2_kv_pool_set_slot_namespace(b->kv_pool, sl->slot_id, slot_ns_hash(b, sl->lora_id, sl->loops));
             (void)dory2_kv_pool_commit_tokens(b->kv_pool, sl->slot_id, reqs[i].prompt_toks, 0, ch);
         } else if (b_want_dyn && !b_hard_pinned) {
             /* Multi-chunk dynamic prompt (max_m < P < hard_pin): Pass 1 Prelude + O(1) tail router -> Pass 2 Core+Coda. */
@@ -5914,6 +5923,7 @@ dory2_status_t dory2_mac_generate_batch(dory2_mac_backend_t *b, const dory2_gen_
                     sl->router_score = rdec.s_prompt;
                     sl->router_pin_reason = (uint32_t)rdec.pin_reason;
                     sl->router_ms = rt_ms_acc;
+                    dory2_kv_pool_set_slot_namespace(b->kv_pool, sl->slot_id, slot_ns_hash(b, sl->lora_id, sl->loops));
                 }
             }
             done = 0u;

@@ -395,6 +395,11 @@ static void radix_insert(dory2_kv_pool_t *p, dory2_hash128_t key, uint32_t blk_i
     for (uint32_t s = 0u; s <= p->radix_mask; ++s) {
         kv_radix_slot_t *e = &p->radix[(idx + s) & p->radix_mask];
         if (e->blk_id == DORY2_INVALID_BLOCK || dory2_hash128_eq(e->key, key)) {
+            if (e->blk_id != DORY2_INVALID_BLOCK && e->blk_id != blk_id && e->blk_id < p->cfg.n_phys_blocks) {
+                p->blks[e->blk_id].indexed = false;
+                p->blks[e->blk_id].key.lo = 0u;
+                p->blks[e->blk_id].key.hi = 0u;
+            }
             e->key = key;
             e->blk_id = blk_id;
             return;
