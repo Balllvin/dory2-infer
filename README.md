@@ -1,0 +1,114 @@
+# dory2-infer
+
+Standalone inference engines and GPU kernels for Dory 2.0 4B across Apple Silicon (`metal/`), NVIDIA CUDA (`cuda/`), and AMD Radeon Pro VII (`hip_gfx906/`). Every backend links only its native platform runtime (Metal/Accelerate, `libcudart`, or `libamdhip64`), with no MLX, ggml, llama.cpp, cuBLAS, rocBLAS, or PyTorch runtime dependency in the compiled C/C++/GPU engines.
+
+## Model architecture
+
+Dory 2.0 4B is a 52-layer looped hybrid model (`d_model = 3072`, `d_ff = 12288`, `vocab_size = 131072`) combining Gated Delta Product (GDP, `M = 3`, `H_v = 96`, `d_k = 64`, `d_v = 32`), NoPE grouped-query attention (`H_q = 24`, `H_kv = 8`, `head_dim = 128`), and squared-ReLU (`ReLU^2`) feed-forward blocks. Layers split into three contiguous stages:
+
+- Prelude (`L0..12`): runs once per token to produce the frozen representation `h_13`.
+- Core (`L13..37`): loops `K in {1, 2, 3, 4}` times with per-loop FiLM conditioning and per-loop or shared KV/GDP state.
+- Coda (`L38..51`): runs once after the final Core loop to produce output logits.
+
+Dynamic Looping uses Router v2 (`ContextEMADory2Router`, `< 1 MB` in FP16) over the Prelude hidden states `h_13` to pick a turn-level loop depth `K in {1, 2, 4}` before entering the Core. Long prompts (`>= 32,768` tokens) and compaction turns hard-pin to `K = 4` in O(1) time without running router matrix multiplications.
+
+## Pretrained weights
+
+- BF16 checkpoint: https://huggingface.co/balllvin/dory-2.0-DL-OBLITERATED
+- FITQ 2.0 quantized checkpoint (`5.05 bpw`): https://huggingface.co/balllvin/dory-2.0-DL-OBLITERATED-FITQ
+
+## Backends
+
+### `metal/` (Apple Silicon, pure C11 + Metal 4)
+
+The macOS backend compiles as a single C11 binary (`dory2-mac`) with runtime MSL 4.0 shaders and an OpenAI-compatible HTTP/SSE server (`/v1/chat/completions`, `/v1/responses`, `/v1/models`). It supports FITQ 2.0 (`5.05 bpw`) dequantization, BF16/Q8/Q4/NVFP4 KV caches with optional FWHT-128 KV rotation, Dynamic Looping Router v2 (`.d2rt`), lossless `loop_draft` speculative decoding, and concurrent Multi-LoRA hot-loading for up to 8 resident adapters selectable per request (`model:adapter` or `lora_adapter`).
+
+### `cuda/` (NVIDIA SM75 / SM80 / SM89, C++20 + CUDA)
+
+The CUDA backend builds `libdory_l4.so` for Turing (`sm_75`), Ampere (`sm_80`), and Ada (`sm_89`) GPUs without cuBLAS or cuDNN. It provides precision-strict kernels (`--use_fast_math` omitted on recurrence and reduction units) for Router v2, sparse `ReLU^2` down-projection (`Sp-Union`), `M = 3` GDP decode and Householder `TreeWY` verification, NoPE FlashAttention-2 with paged Q8/Q4 KV, FiLM/LoRA conditioning, FITQ 2.0 weight adaptation, CUDA Graph bucketing, and deterministic split-V sampling. Reference Python modules in `cuda/python/` cover the ctypes bridge (`dory_l4_bridge.py`), Router v2 reference (`router_v2_ref.py`), and `PackLoop` / `DirectEAGLE31Drafter` / `M3TreeWYVerifier` (`eagle3_packloop.py`).
+
+### `hip_gfx906/` (AMD Radeon Pro VII `gfx906`, 16 GB HBM2)
+
+Official ROCm 6.4+ drops `gfx906` from `rocBLAS` and Tensile. The `hip_gfx906/` backend compiles directly with `hipcc --offload-arch=gfx906` against `libamdhip64` only, implementing zero-point-folded W4A8 GEMV/GEMM (`v_dot4_i32_i8`), transposed `Q4_N32` sparse-token `ReLU^2` down-projection, wavefront64 `M = 3` GDP + `TreeWY`, and Four-Zone NoPE FlashAttention-2 with `SVD-512 Q8_0` latent KV compression sized to stay within the 15.0 GiB ECC HBM2 budget. See [hip_gfx906/README.md](hip_gfx906/README.md) for ROCm container bring-up and hardware limits.
+
+## Verified benchmarks
+
+### Apple M5 Pro throughput (FITQ 2.0 `5.05 bpw` + Dynamic Looping, `tau = (2.450, 2.451)`)
+
+| Concurrency | Aggregate throughput | Notes |
+|---|---|---|
+| `C = 1` | `20.7 tok/s` | Single stream |
+| `C = 8` | `69.2 tok/s` | |
+| `C = 16` | `124.3 tok/s` | |
+| `C = 24` | `180.4 tok/s` | `8.7 tok/s/stream` |
+| `C = 32` | `148.9 tok/s` | |
+
+### Dynamic Looping 3-way shootout (`188` clean traces)
+
+| Slice | Fixed `K = 1` | Dynamic Looping | Fixed `K = 4` |
+|---|---|---|---|
+| Slice 3 (Coding / Reasoning) | `87.5%` | `93.8%` | `93.8%` |
+| Slice 4 (JSON / Tool) | `85.7%` | `100.0%` | `100.0%` |
+
+Router v2 achieved `6/6` (`100%`) recall on prompts that require `K = 4`, with `0/49` regressions against fixed `K = 4` (`LTT 90%` upper bound `4.6% <= 5.0%`).
+
+### CUDA `sm_75` live Router v2 kernel
+
+- Weight footprint: `813.4 KB` (FP16)
+- Numerical parity vs FP32 reference: `max_s_err = 5.66e-5`
+- Latency: `176.1 us` (`P = 64`), `508.4 us` (`P = 1024`)
+
+## Build and run
+
+### Apple Silicon (`metal/`)
+
+```bash
+cd metal
+make -j8
+make test-cpu && make test-router-parity && make test-server-unit && make check-deps && make asan
+```
+
+Run the OpenAI-compatible HTTP/SSE server against a local FITQ 2.0 checkpoint:
+
+```bash
+cd metal
+./build/dory2-mac \
+  --model ./models/dory-2.0-DL-OBLITERATED-FITQ \
+  --shaders ./shaders \
+  --host 127.0.0.1 \
+  --port 18220 \
+  --loops 4 \
+  --max-ctx 0
+```
+
+Or use the launcher script (defaults to `${DORY2_MODEL_DIR:-./models/dory-2.0-DL-OBLITERATED-FITQ}`):
+
+```bash
+DORY2_MODEL_DIR=/path/to/dory-2.0-DL-OBLITERATED-FITQ ./metal/scripts/serve-dory2-mac.sh
+```
+
+To export a PyTorch Router v2 checkpoint to `.d2rt` for the Metal runtime:
+
+```bash
+python3 metal/scripts/export_router_v2_d2rt.py --input router_v2.pt --output router_v2.d2rt --dtype fp16
+```
+
+### NVIDIA CUDA (`cuda/`)
+
+```bash
+cd cuda
+make CUDA_ARCH=auto all          # or CUDA_ARCH=sm_89, sm_80, sm_75, fatbin
+./tests/verify_sm89_build.sh     # clean SM89 ptxas zero-spill audit + host tests + ctypes check
+```
+
+### AMD Radeon Pro VII (`hip_gfx906/`)
+
+```bash
+cd hip_gfx906
+make test                        # C++20 host numerical parity tests (no ROCm required)
+HSA_OVERRIDE_GFX_VERSION=9.0.6 make lib
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

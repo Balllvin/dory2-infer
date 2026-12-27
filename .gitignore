@@ -1,0 +1,30 @@
+# Build artifacts
+build/
+**/build/
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+*.air
+*.metallib
+*.d
+
+# Model weights & runtime binaries
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.gguf
+*.d2pk
+*.d2rt
+*.d2rf
+models/
+
+# Python & OS
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.DS_Store
