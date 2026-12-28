@@ -62,6 +62,87 @@ except ImportError:
     )
 
 
+_KV_BYTES_PER_ELEM: dict[str, float] = {
+    "fp32": 4.0,
+    "bf16": 2.0,
+    "fp16": 2.0,
+    "fp8": 1.0,
+    "int8": 1.0,
+    "q8_0": 1.0625,
+    "q4_0": 0.5625,
+    "nvfp4": 0.5625,
+}
+
+
+def resolve_dory2_model_dir(model_ref: str | Path, *, cache_dir: str | Path | None = None) -> Path:
+    """Resolve a local checkpoint directory or repository ID into a local directory."""
+    p = Path(model_ref)
+    if p.is_dir():
+        return p
+    import os
+
+    from huggingface_hub import snapshot_download
+
+    tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    kwargs: dict[str, Any] = {"repo_id": str(model_ref), "token": tok}
+    if cache_dir is not None:
+        kwargs["local_dir"] = str(Path(cache_dir) / str(model_ref).replace("/", "__"))
+    return Path(snapshot_download(**kwargs))
+
+
+def compute_physical_context_limit(
+    cfg: Mapping[str, Any],
+    free_vram_bytes: int,
+    *,
+    loops: int = 4,
+    kv_mode: str = "per_loop",
+    kv_quant: str = "bf16",
+    batch_size: int = 1,
+    reserve_frac: float = 0.80,
+    min_ctx: int = 1024,
+) -> int:
+    """Compute max context length physically sustainable by free GPU VRAM."""
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), Mapping) else cfg
+    max_pos = int(tc.get("max_position_embeddings", 262144))
+    if free_vram_bytes <= 0:
+        return max_pos
+    layer_types = tuple(str(x) for x in tc.get("layer_types", ()))
+    n_in = int(tc.get("n_input_layers", 0))
+    n_rec = int(tc.get("n_recurrent_layers", 0))
+    if not layer_types:
+        return max_pos
+    kv_mult = int(loops) if kv_mode == "per_loop" else 1
+    attn_slots = sum(
+        (kv_mult if n_in <= i < n_in + n_rec else 1)
+        for i, t in enumerate(layer_types)
+        if t == "full_attention"
+    )
+    gdp_slots = sum(
+        (int(loops) if n_in <= i < n_in + n_rec else 1)
+        for i, t in enumerate(layer_types)
+        if t == "linear_attention"
+    )
+    n_kv = int(tc["num_key_value_heads"])
+    head_dim = int(tc["head_dim"])
+    hv = int(tc["linear_num_value_heads"])
+    v_dim = int(tc["linear_value_head_dim"])
+    hk = int(tc["linear_num_key_heads"])
+    k_dim = int(tc["linear_key_head_dim"])
+    m_hh = int(tc.get("linear_num_householder", 3))
+    conv_k = int(tc.get("linear_conv_kernel_dim", 4))
+    bpe = _KV_BYTES_PER_ELEM.get(str(kv_quant or "bf16").strip().lower(), 2.0)
+    kv_bpt = attn_slots * 2.0 * n_kv * head_dim * bpe
+    mat_elems = hv * v_dim * k_dim
+    conv_ch = m_hh * (hv * v_dim) + (m_hh + 1) * (hk * k_dim)
+    state_bytes = gdp_slots * (mat_elems * 4 + conv_ch * max(0, conv_k - 1) * 4)
+    bs = max(1, int(batch_size))
+    usable = int(free_vram_bytes * reserve_frac) - bs * state_bytes
+    if usable <= 0:
+        return min_ctx
+    phys = int(usable // max(1.0, bs * kv_bpt))
+    return min(max_pos, max(min_ctx, (phys // 512) * 512))
+
+
 # =============================================================================
 # Data Containers & Viterbi Dwell-Smoothed Oracle Labeling
 # =============================================================================
@@ -320,6 +401,7 @@ def _extract_k1_step_features(
     *,
     fsm: StructuralFSM | None = None,
     ema_alpha: float = 0.20,
+    record_from: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run causal K=1 pass over `token_ids`, returning `(h_13, h_37_p1, scalars_fp32, probs_k1)`."""
     device = next(model.parameters()).device
@@ -387,10 +469,11 @@ def _extract_k1_step_features(
             nll = -math.log(max(float(probs[0, nxt].item()), 1e-12))
             ema_surp = nll if pos == 0 else (ema_alpha * nll + (1.0 - ema_alpha) * ema_surp)
 
-        h13_list.append(h_in[:, -1, :].detach().cpu())
-        h37_list.append(state[:, -1, :].detach().cpu())
-        sc_list.append(sc.squeeze(0).detach().cpu())
-        p1_list.append(probs.squeeze(0).detach().cpu())
+        if pos >= int(record_from):
+            h13_list.append(h_in[:, -1, :].detach().cpu())
+            h37_list.append(state[:, -1, :].detach().cpu())
+            sc_list.append(sc.squeeze(0).detach().cpu())
+            p1_list.append(probs.squeeze(0).detach().cpu())
 
     return (
         torch.cat(h13_list, dim=0),
@@ -398,6 +481,91 @@ def _extract_k1_step_features(
         torch.stack(sc_list, dim=0),
         torch.stack(p1_list, dim=0),
     )
+
+
+def resolve_sdl_safe_eos_ids(
+    tokenizer: Any | None = None,
+    *,
+    eos_token_id: int | Sequence[int] | None = None,
+    fallback: Sequence[int] = (11, 2),
+) -> tuple[int, ...]:
+    """Resolve EOS token IDs strictly excluding `0` and `unk_token_id` (prevents `!` EOS trap)."""
+    forbidden: set[int] = {0}
+    if tokenizer is not None:
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        if unk_id is not None:
+            forbidden.add(int(unk_id))
+    out: list[int] = []
+
+    def _add(val: Any) -> None:
+        if val is None:
+            return
+        if isinstance(val, (list, tuple, set)):
+            for x in val:
+                _add(x)
+            return
+        iv = int(val)
+        if iv > 0 and iv not in forbidden and iv not in out:
+            out.append(iv)
+
+    _add(eos_token_id)
+    if tokenizer is not None:
+        _add(getattr(tokenizer, "eos_token_id", None))
+        for special_eos in ("<|im_end|>", "</s>"):
+            try:
+                ids = tokenizer.encode(special_eos, add_special_tokens=False)
+                if len(ids) == 1:
+                    _add(ids[0])
+            except Exception:
+                pass
+    for fb in fallback:
+        _add(fb)
+    return tuple(out) if out else (11, 2)
+
+
+def load_sdl_tokenizer(model_dir: str | Path) -> Any:
+    """Transformers v5-safe tokenizer loader: PreTrainedTokenizerFast -> Qwen2TokenizerFast -> AutoTokenizer."""
+    try:
+        from transformers import PreTrainedTokenizerFast
+
+        md = Path(model_dir)
+        if not md.is_dir():
+            md = resolve_dory2_model_dir(model_dir)
+        tok_file = md / "tokenizer.json"
+        if tok_file.is_file():
+            tcfg_path = md / "tokenizer_config.json"
+            tcfg = json.loads(tcfg_path.read_text(encoding="utf-8")) if tcfg_path.is_file() else {}
+            ct_path = md / "chat_template.jinja"
+            chat_template = ct_path.read_text(encoding="utf-8") if ct_path.is_file() else tcfg.get("chat_template")
+
+            def _tok_str(val: Any) -> str | None:
+                if isinstance(val, dict):
+                    return val.get("content")
+                return str(val) if val is not None else None
+
+            bos = _tok_str(tcfg.get("bos_token"))
+            eos = _tok_str(tcfg.get("eos_token"))
+            unk = _tok_str(tcfg.get("unk_token"))
+            pad = _tok_str(tcfg.get("pad_token")) or eos
+            return PreTrainedTokenizerFast(
+                tokenizer_file=str(tok_file),
+                bos_token=bos,
+                eos_token=eos,
+                unk_token=unk,
+                pad_token=pad,
+                chat_template=chat_template,
+            )
+    except Exception:
+        pass
+    try:
+        from transformers import Qwen2TokenizerFast
+
+        return Qwen2TokenizerFast.from_pretrained(str(model_dir))
+    except Exception:
+        pass
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
 
 
 @torch.no_grad()
@@ -409,7 +577,10 @@ def collect_self_built_oracle_dataset(
     include_k2: bool = False,
     fsm_factory: Any | None = None,
     label_cfg: OracleLabelConfig | None = None,
-    eos_token_id: int | None = None,
+    eos_token_id: int | Sequence[int] | None = None,
+    eos_token_ids: Sequence[int] | None = None,
+    think_end_id: int | None = None,
+    kv_quant: str = "bf16",
     store_dtype: torch.dtype = torch.bfloat16,
 ) -> SDLProbeDataset:
     """Build a Theorem-5-compliant self-built dual-tap oracle dataset on live `Dory2ForCausalLM`.
@@ -417,13 +588,37 @@ def collect_self_built_oracle_dataset(
     For each prompt:
       1. Generates a self-built continuation under `K=1` (reflecting the actual low-depth
          self-built prefix distribution the runtime probe operates on, NOT frozen native-only
-         prefixes!).
+         prefixes!), stopping strictly on safe EOS (`!= 0`), genuine repetition loop, or
+         physical VRAM context headroom (`rollout_tokens_per_prompt=0` for pure physics-only).
       2. Runs paired `K=1` (capturing `h_13`, `h_37^(1)`, 10 FP32 scalars, `P_1`), `K=4`
          (capturing `P_4`), and optional `K=2` (`P_2`) passes over the self-built prefix.
       3. Computes Viterbi-smoothed dwell labels (`y_gt1`, `y_eq4`) and gain weights `w_t`.
     """
     device = next(model.parameters()).device
     engine = SDLEngine(model, use_triton_wy=(device.type == "cuda"))
+
+    eos_set: set[int] = set()
+    if eos_token_ids is not None:
+        eos_set.update(int(x) for x in eos_token_ids if int(x) > 0)
+    if eos_token_id is not None:
+        if isinstance(eos_token_id, (list, tuple, set)):
+            eos_set.update(int(x) for x in eos_token_id if int(x) > 0)
+        elif int(eos_token_id) > 0:
+            eos_set.add(int(eos_token_id))
+
+    kv_q = str(kv_quant or "bf16").strip().lower()
+    if kv_q == "none":
+        kv_q = "bf16"
+    max_pos = int(model.cfg_dict.get("max_position_embeddings", 262144))
+    phys_ctx = max_pos
+    if device.type == "cuda" and torch.cuda.is_available():
+        try:
+            free_b, _ = torch.cuda.mem_get_info(device)
+            phys_ctx = compute_physical_context_limit(
+                model.cfg_dict, int(free_b), loops=4, kv_mode="per_loop", kv_quant=kv_q, batch_size=1
+            )
+        except Exception:
+            phys_ctx = max_pos
 
     all_h13: list[torch.Tensor] = []
     all_h37: list[torch.Tensor] = []
@@ -438,6 +633,8 @@ def collect_self_built_oracle_dataset(
     for seq_idx, p_ids in enumerate(prompt_token_seqs):
         if not p_ids:
             continue
+        phys_room = max(1, phys_ctx - len(p_ids) - 16)
+        step_lim = phys_room if int(rollout_tokens_per_prompt) <= 0 else min(phys_room, int(rollout_tokens_per_prompt))
         # Step 1: Generate self-built continuation using SDLEngine at K=1 (Theorem 5!)
         req = engine.create_request(f"oracle_sb_{seq_idx}", initial_k=1)
         last_logits: torch.Tensor | None = None
@@ -448,10 +645,14 @@ def collect_self_built_oracle_dataset(
         gen_ids: list[int] = []
         assert last_logits is not None
         nxt = int(torch.argmax(last_logits, dim=-1).item())
-        for _ in range(max(1, int(rollout_tokens_per_prompt))):
+        for step_i in range(step_lim):
             gen_ids.append(nxt)
-            if eos_token_id is not None and nxt == int(eos_token_id):
+            if nxt in eos_set:
                 break
+            if step_i >= 47 and step_i % 16 == 15:
+                is_lp, _ = d2t.detect_genuine_repetition_loop(gen_ids, p_ids, think_end_id=think_end_id)
+                if is_lp:
+                    break
             last_logits, _ = engine.step_token(
                 req, nxt, enable_mode_b_fallback=False, enable_maintenance_flush=False
             )
@@ -461,25 +662,24 @@ def collect_self_built_oracle_dataset(
         gen_start = len(p_ids)
 
         # Step 2: Paired K=1 feature extraction + K=4 (and optional K=2) exact oracle pass
+        # Slice hidden states to [gen_start:] BEFORE lm_head to avoid materializing [T_prompt, 131k] logits!
         fsm = fsm_factory() if fsm_factory is not None else None
-        h13, h37, sc, p1 = _extract_k1_step_features(model, full_seq, fsm=fsm)
+        h13_g, h37_g, sc_g, p1_g = _extract_k1_step_features(
+            model, full_seq, fsm=fsm, record_from=gen_start
+        )
 
         ids_t = torch.tensor([full_seq], dtype=torch.long, device=device)
         with ieee_fp32_guard():
-            l4 = model(ids_t, n_loops=4, kv_mode="per_loop").squeeze(0)
-            p4 = F.softmax(l4.float(), dim=-1).cpu()
-            p2: torch.Tensor | None = None
+            h4 = model.forward_hidden(ids_t, n_loops=4, kv_mode="per_loop")[:, gen_start:, :]
+            l4_g = d2t._decode_linear(model.lm_head, h4).squeeze(0)
+            p4_g = F.softmax(l4_g.float(), dim=-1).cpu()
+            del h4, l4_g
+            p2_g: torch.Tensor | None = None
             if include_k2:
-                l2 = model(ids_t, n_loops=2, kv_mode="per_loop").squeeze(0)
-                p2 = F.softmax(l2.float(), dim=-1).cpu()
-
-        # Score exclusively on the self-built continuation tokens [gen_start:]
-        h13_g = h13[gen_start:]
-        h37_g = h37[gen_start:]
-        sc_g = sc[gen_start:]
-        p1_g = p1[gen_start:]
-        p4_g = p4[gen_start:]
-        p2_g = p2[gen_start:] if p2 is not None else None
+                h2 = model.forward_hidden(ids_t, n_loops=2, kv_mode="per_loop")[:, gen_start:, :]
+                l2_g = d2t._decode_linear(model.lm_head, h2).squeeze(0)
+                p2_g = F.softmax(l2_g.float(), dim=-1).cpu()
+                del h2, l2_g
 
         lbl = compute_oracle_labels_viterbi(p1_g, p4_g, p_k2=p2_g, cfg=label_cfg)
         n_tok = sc_g.shape[0]
@@ -883,26 +1083,63 @@ def load_sdl_probe_checkpoint(
 # =============================================================================
 
 DEFAULT_CALIBRATION_PROMPTS: tuple[str, ...] = (
-    "<special_10>user\nWrite a Python function to compute the longest increasing subsequence in O(n log n) time.<special_11>\n<special_10>assistant\n<think>\n",
-    "<special_10>user\nSolve 3x^2 - 14x + 8 = 0 and verify both roots.<special_11>\n<special_10>assistant\n<think>\n",
-    "<special_10>user\nImplement an LRU cache with O(1) get and put using a doubly linked list and hash map.<special_11>\n<special_10>assistant\n<think>\n",
-    "<special_10>user\nExplain how Raft leader election prevents split votes.<special_11>\n<special_10>assistant\n<think>\n",
-    "<special_10>user\nWrite a SQL query to find the top 3 earners per department.<special_11>\n<special_10>assistant\n<think>\n",
-    "<special_10>user\nDerive the closed-form sum of i^2 from i=1 to n by induction.<special_11>\n<special_10>assistant\n<think>\n",
+    "<|im_start|>user\nWrite a Python function to compute the longest increasing subsequence in O(n log n) time.<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>user\nSolve 3x^2 - 14x + 8 = 0 and verify both roots.<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>user\nImplement an LRU cache with O(1) get and put using a doubly linked list and hash map.<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>user\nExplain how Raft leader election prevents split votes.<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>user\nWrite a SQL query to find the top 3 earners per department.<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    "<|im_start|>user\nDerive the closed-form sum of i^2 from i=1 to n by induction.<|im_end|>\n<|im_start|>assistant\n<think>\n",
 )
 
 
-def _load_prompts_jsonl(path: Path, max_prompts: int) -> list[str]:
+def format_dory2_chat_prompt(row_or_text: Mapping[str, Any] | str, tokenizer: Any | None = None) -> str:
+    """Format a decontaminated prompt row (`messages` or `prompt`) using Dory 2.0 native chat template."""
+    if isinstance(row_or_text, Mapping):
+        msgs = row_or_text.get("messages")
+        if isinstance(msgs, list) and msgs:
+            if tokenizer is not None and hasattr(tokenizer, "apply_chat_template"):
+                try:
+                    return str(tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
+                except Exception:
+                    pass
+            parts: list[str] = []
+            for m in msgs:
+                if isinstance(m, Mapping):
+                    role = str(m.get("role") or "user")
+                    content = str(m.get("content") or "")
+                    parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+            return "".join(parts) + "<|im_start|>assistant\n<think>\n"
+        txt = str(row_or_text.get("prompt") or row_or_text.get("text") or "")
+    else:
+        txt = str(row_or_text or "")
+
+    if not txt:
+        return ""
+    if "<|im_start|>" in txt:
+        return txt
+    if tokenizer is not None and hasattr(tokenizer, "apply_chat_template"):
+        try:
+            return str(
+                tokenizer.apply_chat_template(
+                    [{"role": "user", "content": txt}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+            )
+        except Exception:
+            pass
+    return f"<|im_start|>user\n{txt}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+
+
+def _load_prompts_jsonl(path: Path, max_prompts: int, *, tokenizer: Any | None = None) -> list[str]:
     prompts: list[str] = []
     with path.open("r", encoding="utf-8") as fh:
         for line in fh:
             if not line.strip():
                 continue
             row = json.loads(line)
-            txt = row.get("prompt") or row.get("text") or ""
+            txt = format_dory2_chat_prompt(row, tokenizer=tokenizer)
             if txt:
-                if "<special_10>user" not in txt:
-                    txt = f"<special_10>user\n{txt}<special_11>\n<special_10>assistant\n<think>\n"
                 prompts.append(txt)
             if len(prompts) >= max_prompts:
                 break
@@ -911,13 +1148,24 @@ def _load_prompts_jsonl(path: Path, max_prompts: int) -> list[str]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Train & CompCRC-calibrate SDL Rank-32 Dual-Tap Trigger Probe.")
-    ap.add_argument("--model-dir", type=str, required=True, help="Path to Dory 2.0 safetensors checkpoint directory.")
-    ap.add_argument("--prompts-jsonl", type=str, default=None, help="Optional JSONL prompt file.")
+    ap.add_argument("--model-dir", type=str, required=True, help="Local Dory 2.0 checkpoint dir or HF repo ID.")
+    ap.add_argument(
+        "--prompts-jsonl",
+        type=str,
+        default=None,
+        help="Optional decontaminated JSONL prompt file (e.g. results/router_v3_prompts_strat180.jsonl).",
+    )
     ap.add_argument("--dataset-in", type=str, default=None, help="Optional pre-collected SDLProbeDataset .pt path.")
     ap.add_argument("--dataset-out", type=str, default=None, help="Optional path to save collected oracle dataset .pt.")
     ap.add_argument("--out-ckpt", type=str, required=True, help="Output path for sdl_trigger_probe.pt (<1 MB).")
     ap.add_argument("--max-prompts", type=int, default=32)
-    ap.add_argument("--rollout-tokens", type=int, default=64)
+    ap.add_argument(
+        "--rollout-tokens",
+        type=int,
+        default=0,
+        help="Oracle self-built tokens per prompt (0 = physics-only context limit; stops on EOS or genuine repetition loop).",
+    )
+    ap.add_argument("--kv-quant", type=str, default="bf16")
     ap.add_argument("--include-k2", action="store_true")
     ap.add_argument("--d-min", type=int, default=8)
     ap.add_argument("--epochs", type=int, default=30)
@@ -936,17 +1184,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.dataset_in:
         ds = SDLProbeDataset.load(args.dataset_in)
     else:
-        from transformers import AutoTokenizer
-
         dt = torch.bfloat16 if args.dtype == "bfloat16" else torch.float32
-        tok = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=True)
+        resolved_dir = resolve_dory2_model_dir(args.model_dir)
+        tok = load_sdl_tokenizer(resolved_dir)
         model = d2t.Dory2ForCausalLM.from_pretrained_safetensors(
-            args.model_dir, dtype=dt, device=args.device, use_triton_gdp=(args.device.startswith("cuda"))
+            resolved_dir, dtype=dt, device=args.device, use_triton_gdp=(args.device.startswith("cuda"))
         )
         model.eval()
 
         if args.prompts_jsonl:
-            raw_prompts = _load_prompts_jsonl(Path(args.prompts_jsonl), args.max_prompts)
+            raw_prompts = _load_prompts_jsonl(Path(args.prompts_jsonl), args.max_prompts, tokenizer=tok)
         else:
             raw_prompts = list(DEFAULT_CALIBRATION_PROMPTS[: args.max_prompts])
 
@@ -960,6 +1207,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ids = tok.encode(ch, add_special_tokens=False)
             if len(ids) == 1:
                 closed_delims.append(ids[0])
+        safe_eos_ids = resolve_sdl_safe_eos_ids(tok)
 
         def _make_fsm() -> StructuralFSM:
             return StructuralFSM(
@@ -977,7 +1225,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             include_k2=args.include_k2,
             fsm_factory=_make_fsm,
             label_cfg=lbl_cfg,
-            eos_token_id=getattr(tok, "eos_token_id", None),
+            eos_token_ids=safe_eos_ids,
+            think_end_id=think_close[-1] if think_close else None,
+            kv_quant=args.kv_quant,
         )
         if args.dataset_out:
             ds.save(args.dataset_out)

@@ -1231,6 +1231,118 @@ if HAS_TRITON:
         out = y * rstd * w
         tl.store(y_ptr + row * stride_y + ch, out.to(y_ptr.dtype.element_ty), mask=mask)
 
+    @triton.jit
+    def _triton_gqa_decode_kernel(
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        mask_ptr,
+        start_s_ptr,
+        out_ptr,
+        S,
+        scale,
+        stride_qb,
+        stride_qhk,
+        stride_qg,
+        stride_qd,
+        stride_kb,
+        stride_khk,
+        stride_ks,
+        stride_kd,
+        stride_vb,
+        stride_vhk,
+        stride_vs,
+        stride_vd,
+        stride_mb,
+        stride_ms,
+        stride_ob,
+        stride_ohk,
+        stride_og,
+        stride_od,
+        G: tl.constexpr,
+        D: tl.constexpr,
+        HAS_MASK: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        """Batch-size-invariant & left-pad-invariant IEEE FP32 online-softmax GQA decode (T=1).
+
+        Each (b, hk) program runs completely independently of batch size B and starts its KV
+        tile loop at `start_s[b]` (the first valid KV slot), guaranteeing bit-identical FP32
+        accumulation across B=1..N and across arbitrary left-pad lengths with 0B FP32 KV copy.
+        """
+        pid_b = tl.program_id(0).to(tl.int64)
+        pid_hk = tl.program_id(1).to(tl.int64)
+
+        og = tl.arange(0, BLOCK_G)
+        od = tl.arange(0, BLOCK_D)
+        mg = og < G
+        md = od < D
+
+        q_base = q_ptr + pid_b * stride_qb + pid_hk * stride_qhk
+        q_blk = tl.load(
+            q_base + og[:, None] * stride_qg + od[None, :] * stride_qd,
+            mask=mg[:, None] & md[None, :],
+            other=0.0,
+        ).to(tl.float32)
+
+        s_start = tl.load(start_s_ptr + pid_b).to(tl.int32) if HAS_MASK else 0
+        k_base = k_ptr + pid_b * stride_kb + pid_hk * stride_khk
+        v_base = v_ptr + pid_b * stride_vb + pid_hk * stride_vhk
+        m_base = mask_ptr + pid_b * stride_mb
+
+        m_i = tl.full([BLOCK_G], -float("inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_G], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_G, BLOCK_D], dtype=tl.float32)
+
+        os_rel = tl.arange(0, BLOCK_S)
+        pos = s_start
+        while pos < S:
+            offs_s = pos + os_rel
+            ms = offs_s < S
+            if HAS_MASK:
+                m_val = tl.load(m_base + offs_s * stride_ms, mask=offs_s < S, other=0)
+                ms = ms & (m_val != 0)
+
+            k_blk = tl.load(
+                k_base + offs_s[:, None] * stride_ks + od[None, :] * stride_kd,
+                mask=ms[:, None] & md[None, :],
+                other=0.0,
+            ).to(tl.float32)
+
+            qk = tl.dot(q_blk, tl.trans(k_blk), input_precision="ieee") * scale
+            qk = tl.where(ms[None, :], qk, -float("inf"))
+
+            m_blk = tl.max(qk, axis=1)
+            m_new = tl.maximum(m_i, m_blk)
+            m_new_finite = m_new > -float("inf")
+            m_i_finite = m_i > -float("inf")
+            safe_d = tl.where(m_i_finite & m_new_finite, m_i - m_new, -1e9)
+            alpha = tl.where(m_i_finite & m_new_finite, tl.extra.cuda.libdevice.exp(safe_d), 0.0)
+            safe_qk = tl.where(ms[None, :] & m_new_finite[:, None], qk - m_new[:, None], -1e9)
+            p = tl.where(ms[None, :] & m_new_finite[:, None], tl.extra.cuda.libdevice.exp(safe_qk), 0.0)
+
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+
+            v_blk = tl.load(
+                v_base + offs_s[:, None] * stride_vs + od[None, :] * stride_vd,
+                mask=ms[:, None] & md[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            acc = acc * alpha[:, None] + tl.dot(p, v_blk, input_precision="ieee")
+            m_i = m_new
+            pos += BLOCK_S
+
+        inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+        out = acc * inv_l[:, None]
+        o_base = out_ptr + pid_b * stride_ob + pid_hk * stride_ohk
+        tl.store(
+            o_base + og[:, None] * stride_og + od[None, :] * stride_od,
+            out.to(out_ptr.dtype.element_ty),
+            mask=mg[:, None] & md[None, :],
+        )
+
 
 # =============================================================================
 # Autograd Function for Triton Inter-Chunk Scan (Training + Prefill)
@@ -1660,6 +1772,81 @@ def triton_gated_group_rmsnorm(
         HK=hk, GROUP_SIZE=group_size, eps=float(eps), BLOCK_G=block_g,
     )
     return y.view(b, t, val_total)
+
+
+def triton_gqa_decode(
+    q: torch.Tensor,
+    k_all: torch.Tensor,
+    v_all: torch.Tensor,
+    *,
+    scale: float,
+    kv_valid_mask: torch.Tensor | None = None,
+    force_ref: bool = False,
+) -> torch.Tensor:
+    """Batch-size-invariant & left-pad-invariant IEEE FP32 GQA single-token decode (T=1).
+
+    Args:
+      q: `[B, n_heads, 1, head_dim]`
+      k_all: `[B, n_kv_heads, S, head_dim]`
+      v_all: `[B, n_kv_heads, S, head_dim]`
+      scale: `1 / sqrt(head_dim)`
+      kv_valid_mask: optional `[B, S]` bool tensor (True = valid, False = pad/masked).
+
+    Returns:
+      `[B, n_heads, 1, head_dim]` in `q.dtype`.
+    """
+    b, n_heads, t, head_dim = q.shape
+    if t != 1:
+        raise ValueError(f"triton_gqa_decode expects t == 1, got {t}")
+    _, n_kv_heads, s_len, _ = k_all.shape
+    g = n_heads // n_kv_heads
+    if kv_valid_mask is not None and kv_valid_mask.shape != (b, s_len):
+        raise ValueError(f"kv_valid_mask shape {tuple(kv_valid_mask.shape)} != {(b, s_len)}")
+
+    needs_grad = torch.is_grad_enabled() and (q.requires_grad or k_all.requires_grad or v_all.requires_grad)
+    if needs_grad or not _can_use_triton(q, force_ref=force_ref):
+        qg = q.float().view(b, n_kv_heads, g, head_dim)
+        scores = torch.matmul(qg, k_all.float().transpose(-2, -1)) * float(scale)
+        if kv_valid_mask is not None:
+            scores = scores.masked_fill(~kv_valid_mask[:, None, None, :], float("-inf"))
+        probs = F.softmax(scores, dim=-1)
+        if kv_valid_mask is not None:
+            has_any = kv_valid_mask.any(dim=-1)[:, None, None, None]
+            probs = torch.where(has_any, probs, torch.zeros_like(probs))
+        return torch.matmul(probs, v_all.float()).view(b, n_heads, 1, head_dim).to(q.dtype)
+
+    q_4d = q.view(b, n_kv_heads, g, head_dim).contiguous()
+    k_c = k_all.contiguous()
+    v_c = v_all.contiguous()
+    out = torch.empty((b, n_kv_heads, g, head_dim), dtype=q.dtype, device=q.device)
+
+    if kv_valid_mask is not None:
+        m_u8 = kv_valid_mask.to(dtype=torch.uint8).contiguous()
+        has_valid = kv_valid_mask.any(dim=-1)
+        first_valid = m_u8.to(torch.int32).argmax(dim=-1)
+        start_s = torch.where(has_valid, first_valid, torch.full_like(first_valid, s_len)).to(torch.int32).contiguous()
+        has_mask = True
+    else:
+        m_u8 = out  # unused dummy pointer when HAS_MASK=False
+        start_s = out  # unused dummy pointer when HAS_MASK=False
+        has_mask = False
+
+    block_g = _next_pow2(g, 16)
+    block_d = _next_pow2(head_dim, 16)
+    block_s = 64
+
+    _triton_gqa_decode_kernel[(b, n_kv_heads)](
+        q_4d, k_c, v_c, m_u8, start_s, out,
+        s_len, float(scale),
+        q_4d.stride(0), q_4d.stride(1), q_4d.stride(2), q_4d.stride(3),
+        k_c.stride(0), k_c.stride(1), k_c.stride(2), k_c.stride(3),
+        v_c.stride(0), v_c.stride(1), v_c.stride(2), v_c.stride(3),
+        m_u8.stride(0) if has_mask else 0, m_u8.stride(1) if has_mask else 0,
+        out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+        G=g, D=head_dim, HAS_MASK=has_mask,
+        BLOCK_G=block_g, BLOCK_S=block_s, BLOCK_D=block_d,
+    )
+    return out.view(b, n_heads, 1, head_dim)
 
 
 # =============================================================================

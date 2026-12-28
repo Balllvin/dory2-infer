@@ -60,7 +60,14 @@ try:
         StructuralFSM,
         ieee_fp32_guard,
     )
-    from train_sdl_probe import load_sdl_probe_checkpoint
+    from train_sdl_probe import (
+        compute_physical_context_limit,
+        format_dory2_chat_prompt,
+        load_sdl_probe_checkpoint,
+        load_sdl_tokenizer,
+        resolve_dory2_model_dir,
+        resolve_sdl_safe_eos_ids,
+    )
 except ImportError:
     from . import dory2_torch as d2t
     from .sdl_engine import (
@@ -73,7 +80,14 @@ except ImportError:
         StructuralFSM,
         ieee_fp32_guard,
     )
-    from .train_sdl_probe import load_sdl_probe_checkpoint
+    from .train_sdl_probe import (
+        compute_physical_context_limit,
+        format_dory2_chat_prompt,
+        load_sdl_probe_checkpoint,
+        load_sdl_tokenizer,
+        resolve_dory2_model_dir,
+        resolve_sdl_safe_eos_ids,
+    )
 
 
 VALID_BENCH_MODES = ("fixed_k4", "fixed_k2", "fixed_k1", "sdl_hybrid_v1", "sdl_full_bidir")
@@ -87,6 +101,7 @@ _CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IG
 @dataclass
 class SDLSpecialTokenIDs:
     eos_id: int
+    eos_ids: tuple[int, ...] = ()
     think_open_ids: tuple[int, ...] = ()
     think_close_ids: tuple[int, ...] = ()
     tool_open_ids: tuple[int, ...] = ()
@@ -96,10 +111,15 @@ class SDLSpecialTokenIDs:
     closed_delim_ids: tuple[int, ...] = ()
     red_zone_ids: tuple[int, ...] = ()
 
+    def __post_init__(self) -> None:
+        if not self.eos_ids:
+            self.eos_ids = (int(self.eos_id),) if int(self.eos_id) > 0 else (11, 2)
+
 
 def resolve_special_token_ids(tokenizer: Any, *, fallback_eos: int = 11) -> SDLSpecialTokenIDs:
-    """Resolve special delimiter / tag token IDs cleanly from any HF or mock tokenizer."""
-    eos = int(getattr(tokenizer, "eos_token_id", None) or fallback_eos)
+    """Resolve special delimiter / tag token IDs cleanly from any HF or mock tokenizer (strictly excluding unk=0)."""
+    safe_eos = resolve_sdl_safe_eos_ids(tokenizer, fallback=(int(fallback_eos), 2))
+    eos = int(safe_eos[0])
 
     def _single_or_last(text: str) -> tuple[int, ...]:
         try:
@@ -141,6 +161,7 @@ def resolve_special_token_ids(tokenizer: Any, *, fallback_eos: int = 11) -> SDLS
     )
     return SDLSpecialTokenIDs(
         eos_id=eos,
+        eos_ids=safe_eos,
         think_open_ids=think_open,
         think_close_ids=think_close,
         tool_open_ids=tool_open,
@@ -152,71 +173,27 @@ def resolve_special_token_ids(tokenizer: Any, *, fallback_eos: int = 11) -> SDLS
     )
 
 
-def _compute_physical_context_limit(
-    cfg: Mapping[str, Any],
-    free_vram_bytes: int,
+def resolve_physics_context_limit(
+    model: d2t.Dory2ForCausalLM,
     *,
-    loops: int = 4,
-    kv_mode: str = "per_loop",
-    kv_bytes_per_elem: float = 2.0,
-    batch_size: int = 1,
-    reserve_frac: float = 0.80,
-    min_ctx: int = 1024,
+    device: torch.device,
+    kv_quant: str = "bf16",
 ) -> int:
-    """Compute max context length physically sustainable by free GPU VRAM."""
-    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), Mapping) else cfg
-    max_pos = int(tc.get("max_position_embeddings", 262144))
-    if free_vram_bytes <= 0:
-        return max_pos
-    layer_types = tuple(str(x) for x in tc.get("layer_types", ()))
-    n_in = int(tc.get("n_input_layers", 0))
-    n_rec = int(tc.get("n_recurrent_layers", 0))
-    if not layer_types:
-        return max_pos
-    kv_mult = int(loops) if kv_mode == "per_loop" else 1
-    attn_slots = sum(
-        (kv_mult if n_in <= i < n_in + n_rec else 1)
-        for i, t in enumerate(layer_types)
-        if t == "full_attention"
-    )
-    gdp_slots = sum(
-        (int(loops) if n_in <= i < n_in + n_rec else 1)
-        for i, t in enumerate(layer_types)
-        if t == "linear_attention"
-    )
-    n_kv = int(tc["num_key_value_heads"])
-    head_dim = int(tc["head_dim"])
-    hv = int(tc["linear_num_value_heads"])
-    v_dim = int(tc["linear_value_head_dim"])
-    hk = int(tc["linear_num_key_heads"])
-    k_dim = int(tc["linear_key_head_dim"])
-    m_hh = int(tc.get("linear_num_householder", 3))
-    conv_k = int(tc.get("linear_conv_kernel_dim", 4))
-    kv_bpt = attn_slots * 2.0 * n_kv * head_dim * kv_bytes_per_elem
-    mat_elems = hv * v_dim * k_dim
-    conv_ch = m_hh * (hv * v_dim) + (m_hh + 1) * (hk * k_dim)
-    state_bytes = gdp_slots * (mat_elems * 4 + conv_ch * max(0, conv_k - 1) * 4)
-    bs = max(1, int(batch_size))
-    usable = int(free_vram_bytes * reserve_frac) - bs * state_bytes
-    if usable <= 0:
-        return min_ctx
-    phys = int(usable // max(1.0, bs * kv_bpt))
-    return min(max_pos, max(min_ctx, (phys // 512) * 512))
-
-
-def resolve_physics_context_limit(model: d2t.Dory2ForCausalLM, *, device: torch.device) -> int:
     """Compute physical context ceiling strictly from `model.cfg_dict` + free GPU VRAM."""
     max_pos = int(model.cfg_dict.get("max_position_embeddings", 262144))
     if device.type != "cuda":
         return max_pos
+    kv_q = str(kv_quant or "bf16").strip().lower()
+    if kv_q == "none":
+        kv_q = "bf16"
     try:
         free_bytes, _ = torch.cuda.mem_get_info(device)
-        return _compute_physical_context_limit(
+        return compute_physical_context_limit(
             model.cfg_dict,
             int(free_bytes),
             loops=4,
             kv_mode="per_loop",
-            kv_bytes_per_elem=2.0,
+            kv_quant=kv_q,
             batch_size=1,
         )
     except Exception:
@@ -360,7 +337,7 @@ def generate_self_built_sdl(
         gen_ids.append(nxt)
         k_hist[req.active_k] = k_hist.get(req.active_k, 0) + 1
 
-        if nxt == special_ids.eos_id:
+        if nxt in special_ids.eos_ids and nxt != 0:
             stop_reason = "eos"
             break
 
@@ -539,12 +516,19 @@ def grade_bigcodebench_solution(
     solution_code: str,
     test_code: str,
     *,
+    code_prompt: str = "",
+    entry_point: str = "task_func",
     timeout_s: float = 15.0,
 ) -> tuple[bool, str]:
     """Execute a BigCodeBench task solution + unittest suite in an isolated temp subprocess."""
     if not solution_code.strip():
         return False, "empty_code"
-    script = f"{solution_code}\n\n{test_code}\n\nif __name__ == '__main__':\n    unittest.main(verbosity=0)\n"
+    full_sol = (
+        solution_code
+        if (not code_prompt or f"def {entry_point}" in solution_code)
+        else f"{code_prompt}\n{solution_code}"
+    )
+    script = f"{full_sol}\n\n{test_code}\n\nif __name__ == '__main__':\n    unittest.main(verbosity=0)\n"
     with tempfile.TemporaryDirectory(prefix="sdl_bcb_") as td:
         p = Path(td) / "test_solution.py"
         p.write_text(script, encoding="utf-8")
@@ -567,16 +551,24 @@ def grade_bigcodebench_solution(
             return False, f"exec_error: {exc}"
 
 
-def load_bcb_tasks(path: str | Path, num_tasks: int = 15) -> list[dict[str, Any]]:
-    tasks: list[dict[str, Any]] = []
+def load_bcb_tasks(
+    path: str | Path,
+    num_tasks: int = 15,
+    *,
+    prefer_eval_split: bool = True,
+) -> list[dict[str, Any]]:
+    all_rows: list[dict[str, Any]] = []
     with Path(path).open("r", encoding="utf-8") as fh:
         for line in fh:
-            if not line.strip():
-                continue
-            tasks.append(json.loads(line))
-            if len(tasks) >= num_tasks:
-                break
-    return tasks
+            if line.strip():
+                all_rows.append(json.loads(line))
+    if prefer_eval_split:
+        eval_rows = [r for r in all_rows if str(r.get("split") or "").strip().lower() == "eval"]
+        if len(eval_rows) >= int(num_tasks):
+            return eval_rows[: int(num_tasks)]
+        if eval_rows:
+            return eval_rows
+    return all_rows[: int(num_tasks)]
 
 
 # =============================================================================
@@ -607,7 +599,7 @@ def run_uuid_needle_continuity_bench(
 
     if tokenizer is not None:
         seg_pre = tokenizer.encode(
-            f"<special_10>user\nRemember every secret code carefully. " + ("padding context " * max(1, prefix_tokens // 4)),
+            f"<|im_start|>user\nRemember every secret code carefully. " + ("padding context " * max(1, prefix_tokens // 4)),
             add_special_tokens=False,
         )[:prefix_tokens]
         seg_needle = tokenizer.encode(
@@ -615,7 +607,7 @@ def run_uuid_needle_continuity_bench(
             add_special_tokens=False,
         )
         seg_query = tokenizer.encode(
-            " What is SECRET_UUID?<special_11>\n<special_10>assistant\n<think>\n",
+            " What is SECRET_UUID?<|im_end|>\n<|im_start|>assistant\n<think>\n",
             add_special_tokens=False,
         )
     else:
@@ -719,13 +711,14 @@ def run_benchmark_suite(
     bidir_verifier: str = "judi",
     run_needle_check: bool = True,
     grade_code: bool = True,
+    kv_quant: str = "bf16",
     debug_step_limit: int | None = None,
 ) -> dict[str, Any]:
     """Execute end-to-end self-built SDL benchmark across requested modes and return JSON receipt."""
     device = next(model.parameters()).device
     engine = SDLEngine(model, use_triton_wy=(device.type == "cuda"))
     special_ids = resolve_special_token_ids(tokenizer)
-    phys_ctx = resolve_physics_context_limit(model, device=device)
+    phys_ctx = resolve_physics_context_limit(model, device=device, kv_quant=kv_quant)
 
     probe: Rank32DualTapTriggerProbe | None = None
     tau_1, tau_2 = 0.55, 0.65
@@ -775,12 +768,7 @@ def run_benchmark_suite(
         total_loops = 0
 
         for idx, task in enumerate(tasks):
-            raw_p = str(task.get("prompt", ""))
-            chat_p = (
-                raw_p
-                if "<special_10>user" in raw_p
-                else f"<special_10>user\n{raw_p}<special_11>\n<special_10>assistant\n<think>\n"
-            )
+            chat_p = format_dory2_chat_prompt(task, tokenizer=tokenizer)
             p_ids = tokenizer.encode(chat_p, add_special_tokens=False)
             gen = generate_self_built_sdl(
                 engine,
@@ -801,7 +789,12 @@ def run_benchmark_suite(
             grade_note = "ungraded"
             if grade_code and "test" in task:
                 code = extract_python_code(gen.text)
-                passed, grade_note = grade_bigcodebench_solution(code, str(task["test"]))
+                passed, grade_note = grade_bigcodebench_solution(
+                    code,
+                    str(task["test"]),
+                    code_prompt=str(task.get("code_prompt") or ""),
+                    entry_point=str(task.get("entry_point") or "task_func"),
+                )
                 if passed:
                     n_passed += 1
 
@@ -897,16 +890,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--out-json", type=str, required=True, help="Output JSON receipt path.")
     ap.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--dtype", type=str, default="bfloat16", choices=("bfloat16", "float32"))
+    ap.add_argument("--kv-quant", type=str, default="bf16")
     ap.add_argument("--skip-needle", action="store_true")
     ap.add_argument("--no-grade", action="store_true")
     args = ap.parse_args(argv)
 
-    from transformers import AutoTokenizer
-
     dt = torch.bfloat16 if args.dtype == "bfloat16" else torch.float32
-    tok = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=True)
+    resolved_dir = resolve_dory2_model_dir(args.model_dir)
+    tok = load_sdl_tokenizer(resolved_dir)
     model = d2t.Dory2ForCausalLM.from_pretrained_safetensors(
-        args.model_dir,
+        resolved_dir,
         dtype=dt,
         device=args.device,
         use_triton_gdp=args.device.startswith("cuda"),
@@ -926,6 +919,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         bidir_verifier=args.bidir_verifier,
         run_needle_check=not args.skip_needle,
         grade_code=not args.no_grade,
+        kv_quant=args.kv_quant,
         debug_step_limit=None,  # ZERO artificial token cap on live runs!
     )
     out_p = Path(args.out_json)

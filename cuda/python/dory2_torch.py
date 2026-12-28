@@ -90,6 +90,21 @@ def _decode_linear(mod: nn.Linear, x: torch.Tensor) -> torch.Tensor:
     return mod(x)
 
 
+def _cond_linear(mod: nn.Linear, c: torch.Tensor) -> torch.Tensor:
+    """Batch-size-invariant linear for 1D [C] and 3D [B, 1, C] loop-conditioning vectors."""
+    if (
+        not torch.is_grad_enabled()
+        and _DECODE_LINEAR_PAD_M > 1
+        and c.is_cuda
+        and c.dtype in (torch.float16, torch.bfloat16)
+    ):
+        if c.ndim == 1:
+            return _decode_linear(mod, c.view(1, 1, -1)).view(-1)
+        if c.ndim == 3 and c.shape[1] == 1:
+            return _decode_linear(mod, c)
+    return mod(c)
+
+
 def _is_tok_subseq(needle: Sequence[int], haystack: Sequence[int]) -> bool:
     m = len(needle)
     n = len(haystack)
@@ -411,25 +426,29 @@ class Dory2Attention(nn.Module):
             k_all, v_all = k, v
 
         s_len = k_all.shape[2]
-        # Fast, zero-copy, FP32-accumulated GQA decode for single-token inference (t == 1):
-        # avoids slow masked-SDPA fallback on sm_75 (~6.8x faster) AND cuts left-pad drift ~8x.
-        if (
-            t == 1
-            and attn_mask_override is None
-            and not torch.is_grad_enabled()
-            and (b * self.n_kv_heads * s_len * self.head_dim) <= 80_000_000
-        ):
+        # Batch-size-invariant & left-pad-invariant IEEE FP32 GQA decode for single-token inference (t == 1):
+        # 1) On CUDA + Triton, fused `triton_gqa_decode` gives bit-exact (0.0 diff) parity across B=1..N
+        #    and across any left-pad length, with 0B temporary FP32 KV copy and no 80M SDPA cliff.
+        # 2) Fallback FP32 matmul path on CPU or when Triton is unavailable.
+        if t == 1 and attn_mask_override is None and not torch.is_grad_enabled():
             if kv_valid_mask is not None and kv_valid_mask.shape != (b, s_len):
                 raise ValueError(f"kv_valid_mask shape {tuple(kv_valid_mask.shape)} != {(b, s_len)}")
-            g = self.n_heads // self.n_kv_heads
-            qg = q.float().view(b, self.n_kv_heads, g, self.head_dim)
-            scores = torch.matmul(qg, k_all.float().transpose(-2, -1)) * self.scale
-            if kv_valid_mask is not None:
-                scores = scores.masked_fill(~kv_valid_mask[:, None, None, :], float("-inf"))
-            probs = F.softmax(scores, dim=-1)
-            out = torch.matmul(probs, v_all.float()).view(b, self.n_heads, 1, self.head_dim).to(x.dtype)
-            out = out.transpose(1, 2).contiguous().view(b, 1, self.n_heads * self.head_dim)
-            return _decode_linear(self.o_proj, out)
+            if q.is_cuda:
+                tgdp = _get_triton_gdp_mod()
+                if tgdp is not None and hasattr(tgdp, "triton_gqa_decode"):
+                    out = tgdp.triton_gqa_decode(q, k_all, v_all, scale=self.scale, kv_valid_mask=kv_valid_mask)
+                    out = out.transpose(1, 2).contiguous().view(b, 1, self.n_heads * self.head_dim)
+                    return _decode_linear(self.o_proj, out)
+            if (b * self.n_kv_heads * s_len * self.head_dim) <= 80_000_000:
+                g = self.n_heads // self.n_kv_heads
+                qg = q.float().view(b, self.n_kv_heads, g, self.head_dim)
+                scores = torch.matmul(qg, k_all.float().transpose(-2, -1)) * self.scale
+                if kv_valid_mask is not None:
+                    scores = scores.masked_fill(~kv_valid_mask[:, None, None, :], float("-inf"))
+                probs = F.softmax(scores, dim=-1)
+                out = torch.matmul(probs, v_all.float()).view(b, self.n_heads, 1, self.head_dim).to(x.dtype)
+                out = out.transpose(1, 2).contiguous().view(b, 1, self.n_heads * self.head_dim)
+                return _decode_linear(self.o_proj, out)
 
         use_native_gqa = False
         if self.n_kv_heads != self.n_heads:
@@ -778,7 +797,12 @@ class LoopConditioning(nn.Module):
         self.up_proj = nn.Linear(rank, hidden_size, bias=False)
 
     def params_for(self, c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        return (1.0 + self.gamma_head(c), self.beta_head(c), self.adapter_gate(c), 1.0 + self.gate_head(c))
+        return (
+            1.0 + _cond_linear(self.gamma_head, c),
+            _cond_linear(self.beta_head, c),
+            _cond_linear(self.adapter_gate, c),
+            1.0 + _cond_linear(self.gate_head, c),
+        )
 
 
 class Dory2Layer(nn.Module):
@@ -937,15 +961,57 @@ class Dory2ForCausalLM(nn.Module):
         inp = torch.cat([self._sin_emb(prog, self.cond_dim, device, dtype), self._sin_emb(budg, self.cond_dim, device, dtype)], dim=-1)
         return self.loop_conditioner_mlp(inp.unsqueeze(0)).squeeze(0)
 
+    def _cond_vec_mixed(
+        self,
+        ks: Sequence[int],
+        ts: Sequence[int],
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Build per-row conditioning tensor [B, 1, C] bit-identical to scalar `_cond_vec(k, t)`."""
+        memo: dict[tuple[int, int], torch.Tensor] = {}
+        rows: list[torch.Tensor] = []
+        for ki, ti in zip(ks, ts):
+            pair = (int(ki), int(ti))
+            v = memo.get(pair)
+            if v is None:
+                v = self._cond_vec(pair[0], pair[1], device, dtype)
+                memo[pair] = v
+            rows.append(v)
+        return torch.stack(rows, dim=0).unsqueeze(1)
+
     def new_cache(self) -> dict[str, Any]:
         return {"attn": {}, "gdp": {}, "kv_valid_mask": None}
 
     @staticmethod
-    def stack_caches(caches: list[dict[str, Any]]) -> dict[str, Any]:
-        """Stack per-prompt b=1 caches into a single batched cache with left-padded KV + kv_valid_mask."""
+    def stack_caches(
+        caches: list[dict[str, Any]],
+        *,
+        n_loops_per_seq: Sequence[int] | None = None,
+    ) -> dict[str, Any]:
+        """Stack per-prompt b=1 caches into a single batched cache with left-padded KV + kv_valid_mask.
+
+        Supports both uniform-depth caches and mixed-depth prefix-descending caches where
+        `n_loops_per_seq` is non-increasing (`k_0 >= k_1 >= ... >= k_{B-1}`). In mixed-depth
+        mode, per-loop recurrent keys `(layer, t)` (`t >= 1`) are stacked strictly across the
+        contiguous active prefix `0..m_t-1` (zero wasted VRAM on inactive slots).
+        """
         if not caches:
-            return {"attn": {}, "gdp": {}, "kv_valid_mask": None, "kv_pad_lens": []}
+            out_empty: dict[str, Any] = {"attn": {}, "gdp": {}, "kv_valid_mask": None, "kv_pad_lens": []}
+            if n_loops_per_seq is not None:
+                out_empty["n_loops_per_seq"] = []
+            return out_empty
         b = len(caches)
+        ks_list: list[int] | None = None
+        if n_loops_per_seq is not None:
+            ks_list = [int(v) for v in n_loops_per_seq]
+            if len(ks_list) != b:
+                raise ValueError(f"stack_caches n_loops_per_seq len {len(ks_list)} != caches len {b}")
+            if any(ks_list[i] < ks_list[i + 1] for i in range(b - 1)):
+                raise ValueError(
+                    f"stack_caches requires n_loops_per_seq sorted non-increasing (descending), got {ks_list}"
+                )
+
         for j, c in enumerate(caches):
             for key, d in c.get("gdp", {}).items():
                 if int(d["ssm"].shape[0]) != 1:
@@ -955,19 +1021,44 @@ class Dory2ForCausalLM(nn.Module):
                 if int(d["k"].shape[0]) != 1:
                     raise ValueError(f"stack_caches expects b=1 caches, got batch={d['k'].shape[0]} at index {j} attn[{key}]")
                 break
+
+        def _ordered_union_keys(kind: str) -> list[Any]:
+            seen: set[Any] = set()
+            ordered: list[Any] = []
+            for c in caches:
+                for key in c.get(kind, {}).keys():
+                    if key not in seen:
+                        seen.add(key)
+                        ordered.append(key)
+            return ordered
+
+        def _prefix_count(kind: str, key: Any) -> int:
+            m = 0
+            while m < b and key in caches[m].get(kind, {}):
+                m += 1
+            for j in range(m, b):
+                if key in caches[j].get(kind, {}):
+                    raise ValueError(
+                        f"Mixed-depth stack_caches requires caches ordered by non-increasing n_loops "
+                        f"(key {kind}[{key}] missing at row {m} but present at row {j})."
+                    )
+            return m
+
         out_gdp: dict[Any, dict[str, torch.Tensor]] = {}
-        for key in caches[0]["gdp"].keys():
+        for key in _ordered_union_keys("gdp"):
+            m_k = _prefix_count("gdp", key)
             out_gdp[key] = {
-                "conv": torch.cat([c["gdp"][key]["conv"] for c in caches], dim=0),
-                "ssm": torch.cat([c["gdp"][key]["ssm"] for c in caches], dim=0),
+                "conv": torch.cat([caches[j]["gdp"][key]["conv"] for j in range(m_k)], dim=0),
+                "ssm": torch.cat([caches[j]["gdp"][key]["ssm"] for j in range(m_k)], dim=0),
             }
 
         out_attn: dict[Any, dict[str, torch.Tensor]] = {}
-        attn_keys = list(caches[0]["attn"].keys())
+        attn_keys = _ordered_union_keys("attn")
         kv_valid_mask: torch.Tensor | None = None
         pad_lens: list[int] = [0] * b
         if attn_keys:
-            k0_key = attn_keys[0]
+            # Find a key present in all B caches (e.g. prelude/coda/loop-0 full_attention) for prompt lengths.
+            k0_key = next((key for key in attn_keys if _prefix_count("attn", key) == b), attn_keys[0])
             lens = [int(c["attn"][k0_key]["k"].shape[2]) for c in caches]
             l_max = max(lens)
             l_min = min(lens)
@@ -978,33 +1069,56 @@ class Dory2ForCausalLM(nn.Module):
                 for j, pad in enumerate(pad_lens):
                     kv_valid_mask[j, pad:] = True
             for key in attn_keys:
+                m_k = _prefix_count("attn", key)
                 sample_k = caches[0]["attn"][key]["k"]
                 sample_v = caches[0]["attn"][key]["v"]
                 _, n_kv, _, h_dim = sample_k.shape
                 if l_min == l_max:
                     out_attn[key] = {
-                        "k": torch.cat([c["attn"][key]["k"] for c in caches], dim=0),
-                        "v": torch.cat([c["attn"][key]["v"] for c in caches], dim=0),
+                        "k": torch.cat([caches[j]["attn"][key]["k"] for j in range(m_k)], dim=0),
+                        "v": torch.cat([caches[j]["attn"][key]["v"] for j in range(m_k)], dim=0),
                     }
                 else:
-                    k_buf = torch.zeros((b, n_kv, l_max, h_dim), dtype=sample_k.dtype, device=sample_k.device)
-                    v_buf = torch.zeros((b, n_kv, l_max, h_dim), dtype=sample_v.dtype, device=sample_v.device)
-                    for j, pad in enumerate(pad_lens):
+                    k_buf = torch.zeros((m_k, n_kv, l_max, h_dim), dtype=sample_k.dtype, device=sample_k.device)
+                    v_buf = torch.zeros((m_k, n_kv, l_max, h_dim), dtype=sample_v.dtype, device=sample_v.device)
+                    for j in range(m_k):
+                        pad = pad_lens[j]
                         k_buf[j, :, pad:, :] = caches[j]["attn"][key]["k"][0]
                         v_buf[j, :, pad:, :] = caches[j]["attn"][key]["v"][0]
                     out_attn[key] = {"k": k_buf, "v": v_buf}
-        return {
+        res: dict[str, Any] = {
             "attn": out_attn,
             "gdp": out_gdp,
             "kv_valid_mask": kv_valid_mask,
             "kv_pad_lens": pad_lens,
         }
+        if ks_list is not None:
+            res["n_loops_per_seq"] = ks_list
+        return res
 
     @staticmethod
     def slice_cache(cache: dict[str, Any], active_indices: list[int]) -> dict[str, Any]:
-        """Compact finished rows out of a batched cache and trim dead leading left-pad KV columns."""
+        """Compact finished rows out of a batched cache and trim dead leading left-pad KV columns.
+
+        Supports mixed-depth prefix-compacted caches: for per-loop keys with batch dim `m_k < B`,
+        selects `[i for i in active_indices if i < m_k]` and drops keys whose active subset becomes
+        empty (immediately reclaiming VRAM when all deeper-loop slots finish).
+        """
+        old_ks: list[int] | None = cache.get("n_loops_per_seq")
         if not active_indices:
-            return {"attn": {}, "gdp": {}, "kv_valid_mask": None, "kv_pad_lens": []}
+            out_empty: dict[str, Any] = {"attn": {}, "gdp": {}, "kv_valid_mask": None, "kv_pad_lens": []}
+            if old_ks is not None:
+                out_empty["n_loops_per_seq"] = []
+            return out_empty
+        new_ks: list[int] | None = None
+        if old_ks is not None:
+            new_ks = [int(old_ks[i]) for i in active_indices]
+            if any(new_ks[j] < new_ks[j + 1] for j in range(len(new_ks) - 1)):
+                raise ValueError(
+                    f"slice_cache on mixed-depth cache must preserve non-increasing n_loops order; "
+                    f"active_indices={active_indices} yielded {new_ks}"
+                )
+
         dev: torch.device | None = None
         for d in cache["gdp"].values():
             dev = d["ssm"].device
@@ -1014,6 +1128,15 @@ class Dory2ForCausalLM(nn.Module):
                 dev = d["k"].device
                 break
         idx_t = torch.tensor(active_indices, dtype=torch.long, device=dev)
+        sub_idx_cache: dict[int, torch.Tensor | None] = {}
+
+        def _get_idx_t(cur_b: int) -> torch.Tensor | None:
+            if cur_b in sub_idx_cache:
+                return sub_idx_cache[cur_b]
+            sub = [i for i in active_indices if i < cur_b]
+            t_sub = torch.tensor(sub, dtype=torch.long, device=dev) if sub else None
+            sub_idx_cache[cur_b] = t_sub
+            return t_sub
 
         old_pads: list[int] = cache.get("kv_pad_lens") or []
         if old_pads:
@@ -1031,10 +1154,15 @@ class Dory2ForCausalLM(nn.Module):
         for key in list(old_gdp.keys()):
             d = old_gdp.pop(key)
             conv_old = d.pop("conv")
-            conv_s = conv_old.index_select(0, idx_t)
-            del conv_old
             ssm_old = d.pop("ssm")
-            ssm_s = ssm_old.index_select(0, idx_t)
+            cur_b = int(ssm_old.shape[0])
+            k_idx = idx_t if all(i < cur_b for i in active_indices) else _get_idx_t(cur_b)
+            if k_idx is None:
+                del conv_old, ssm_old
+                continue
+            conv_s = conv_old.index_select(0, k_idx)
+            del conv_old
+            ssm_s = ssm_old.index_select(0, k_idx)
             del ssm_old
             new_gdp[key] = {"conv": conv_s, "ssm": ssm_s}
 
@@ -1043,12 +1171,17 @@ class Dory2ForCausalLM(nn.Module):
         for key in list(old_attn.keys()):
             d = old_attn.pop(key)
             k_old = d.pop("k")
-            k_s = k_old.index_select(0, idx_t)
+            v_old = d.pop("v")
+            cur_b = int(k_old.shape[0])
+            k_idx = idx_t if all(i < cur_b for i in active_indices) else _get_idx_t(cur_b)
+            if k_idx is None:
+                del k_old, v_old
+                continue
+            k_s = k_old.index_select(0, k_idx)
             del k_old
             if trim > 0:
                 k_s = k_s[:, :, trim:, :].contiguous()
-            v_old = d.pop("v")
-            v_s = v_old.index_select(0, idx_t)
+            v_s = v_old.index_select(0, k_idx)
             del v_old
             if trim > 0:
                 v_s = v_s[:, :, trim:, :].contiguous()
@@ -1064,12 +1197,15 @@ class Dory2ForCausalLM(nn.Module):
             if trim > 0:
                 new_mask = new_mask[:, trim:].contiguous()
 
-        return {
+        res: dict[str, Any] = {
             "attn": new_attn,
             "gdp": new_gdp,
             "kv_valid_mask": new_mask,
             "kv_pad_lens": new_pads,
         }
+        if new_ks is not None:
+            res["n_loops_per_seq"] = new_ks
+        return res
 
     @staticmethod
     def concat_caches(cache_a: dict[str, Any], cache_b: dict[str, Any]) -> dict[str, Any]:
@@ -1198,7 +1334,7 @@ class Dory2ForCausalLM(nn.Module):
         self,
         state: torch.Tensor,
         h_in: torch.Tensor,
-        k: int,
+        k: int | Sequence[int],
         t: int,
         *,
         kv_mode: str = "per_loop",
@@ -1211,15 +1347,23 @@ class Dory2ForCausalLM(nn.Module):
         use_ckpt: bool = False,
     ) -> torch.Tensor:
         dev, dt = state.device, state.dtype
-        c = self._cond_vec(k, t, dev, dt)
+        if isinstance(k, int):
+            c = self._cond_vec(k, t, dev, dt)
+        else:
+            ks_t = [int(v) for v in k]
+            if len(set(ks_t)) == 1:
+                c = self._cond_vec(ks_t[0], t, dev, dt)
+            else:
+                c = self._cond_vec_mixed(ks_t, [t] * len(ks_t), dev, dt)
         loop_input = state + h_in
         if t == 0:
             xr = loop_input
         else:
-            e_sc = (1.0 + self.seam_entry_gamma(c)).to(dt)
-            e_sh = self.seam_entry_beta(c).to(dt)
-            i_mix = self.seam_input_mix(c).to(dt)
+            e_sc = (1.0 + _cond_linear(self.seam_entry_gamma, c)).to(dt)
+            e_sh = _cond_linear(self.seam_entry_beta, c).to(dt)
+            i_mix = _cond_linear(self.seam_input_mix, c).to(dt)
             xr = e_sc * self.seam_entry_norm(loop_input) + e_sh + i_mix * h_in
+        b_cur = int(state.shape[0])
         for i in range(self.n_in, self.n_in + self.n_rec):
             if use_ckpt:
                 def _ly_rec(h_arg: torch.Tensor, c_arg: torch.Tensor, idx: int = i, ov: bool = (kv_mode == "last_loop" and t > 0)) -> torch.Tensor:
@@ -1236,6 +1380,11 @@ class Dory2ForCausalLM(nn.Module):
             else:
                 lkey = (i, t) if kv_mode == "per_loop" else (i, 0)
                 ac = cache["attn"].setdefault(lkey, {}) if (cache is not None and self.layers[i].ltype == "full_attention") else None
+                # Handle mixed-depth `last_loop` where shared `(i, 0)` holds full B rows while `t >= 1` updates prefix `[:b_cur]`.
+                ac_partial_parent: dict[str, torch.Tensor] | None = None
+                if ac is not None and "k" in ac and int(ac["k"].shape[0]) > b_cur:
+                    ac_partial_parent = ac
+                    ac = {"k": ac["k"][:b_cur], "v": ac["v"][:b_cur]}
                 # GDP is ALWAYS per_loop per MODEL_SPEC.md!
                 gs = cache["gdp"].setdefault((i, t), {}) if (cache is not None and self.layers[i].ltype == "linear_attention") else None
                 xr = self.layers[i](
@@ -1249,18 +1398,22 @@ class Dory2ForCausalLM(nn.Module):
                     cu_seqlens=cu_seqlens,
                     attn_mask_override=attn_mask_override,
                 )
+                if ac_partial_parent is not None and ac is not None:
+                    ac_partial_parent["k"][:b_cur] = ac["k"]
+                    ac_partial_parent["v"][:b_cur] = ac["v"]
             if residual_cb is not None:
                 residual_cb(i, t, xr)
         alpha_base = F.softplus(self.state_update_base_alpha_raw.float()).to(dt)
         beta = torch.sigmoid(_decode_linear(self.state_update_proj, loop_input).float()).to(dt) * alpha_base
         exit_prior = 1.0 if t == 0 else 0.0
-        exit_g = (exit_prior + self.seam_exit_gate(c)).to(dt)
+        exit_proj = _cond_linear(self.seam_exit_gate, c)
+        exit_g = (exit_prior + exit_proj).to(dt)
         return state + exit_g * beta * (xr - state)
 
     def _run_output_block(
         self,
         xo: torch.Tensor,
-        k: int,
+        k: int | Sequence[int],
         *,
         cache: dict[str, Any] | None = None,
         residual_cb: Callable[[int, int, torch.Tensor], None] | None = None,
@@ -1270,7 +1423,14 @@ class Dory2ForCausalLM(nn.Module):
         attn_mask_override: torch.Tensor | None = None,
         use_ckpt: bool = False,
     ) -> torch.Tensor:
-        c_out = self._cond_vec(k, k, xo.device, xo.dtype)
+        if isinstance(k, int):
+            c_out = self._cond_vec(k, k, xo.device, xo.dtype)
+        else:
+            ks_out = [int(v) for v in k]
+            if len(set(ks_out)) == 1:
+                c_out = self._cond_vec(ks_out[0], ks_out[0], xo.device, xo.dtype)
+            else:
+                c_out = self._cond_vec_mixed(ks_out, ks_out, xo.device, xo.dtype)
         for i in range(self.n_in + self.n_rec, len(self.layers)):
             if use_ckpt:
                 def _ly_out(h_arg: torch.Tensor, c_arg: torch.Tensor, idx: int = i) -> torch.Tensor:
@@ -1343,7 +1503,7 @@ class Dory2ForCausalLM(nn.Module):
         self,
         input_ids: torch.Tensor,
         *,
-        n_loops: int | None = None,
+        n_loops: int | Sequence[int] | torch.Tensor | None = None,
         kv_mode: str = "per_loop",
         cache: dict[str, Any] | None = None,
         residual_cb: Callable[[int, int, torch.Tensor], None] | None = None,
@@ -1357,23 +1517,65 @@ class Dory2ForCausalLM(nn.Module):
             raise ValueError(
                 "packed=True requires explicit cu_seqlens to prevent cross-document SSM/conv1d/attention leakage."
             )
+        b_sz, t_seq = int(input_ids.shape[0]), int(input_ids.shape[1])
+
+        # Normalize scalar vs per-row mixed `n_loops`.
+        ks_mixed: list[int] | None = None
+        unperm_idx: torch.Tensor | None = None
+        if n_loops is None:
+            k_scalar = int(getattr(self.config, "n_recurrent_loops", 4))
+        elif isinstance(n_loops, int):
+            k_scalar = int(n_loops)
+        elif isinstance(n_loops, torch.Tensor) and n_loops.ndim == 0:
+            k_scalar = int(n_loops.item())
+        else:
+            ks_raw = [int(v) for v in (n_loops.tolist() if isinstance(n_loops, torch.Tensor) else n_loops)]
+            if len(ks_raw) != b_sz:
+                raise ValueError(f"n_loops sequence len {len(ks_raw)} != batch size {b_sz}")
+            if any(v < 1 or v > self.k_max for v in ks_raw):
+                raise ValueError(f"n_loops entries must be in [1, {self.k_max}], got {ks_raw}")
+            if len(set(ks_raw)) == 1:
+                k_scalar = ks_raw[0]
+            else:
+                k_scalar = max(ks_raw)
+                is_desc = all(ks_raw[i] >= ks_raw[i + 1] for i in range(b_sz - 1))
+                if not is_desc:
+                    if cache is not None:
+                        raise ValueError(
+                            f"Mixed-depth cached forward requires n_loops sorted non-increasing (descending), got {ks_raw}"
+                        )
+                    order = sorted(range(b_sz), key=lambda i: ks_raw[i], reverse=True)
+                    inv_order = [0] * b_sz
+                    for new_pos, old_pos in enumerate(order):
+                        inv_order[old_pos] = new_pos
+                    perm_t = torch.tensor(order, dtype=torch.long, device=input_ids.device)
+                    unperm_idx = torch.tensor(inv_order, dtype=torch.long, device=input_ids.device)
+                    input_ids = input_ids.index_select(0, perm_t)
+                    if h_in_cached is not None:
+                        h_in_cached = h_in_cached.index_select(0, perm_t)
+                    ks_mixed = [ks_raw[i] for i in order]
+                else:
+                    ks_mixed = ks_raw
+                if cache is not None and cache.get("n_loops_per_seq") is not None:
+                    if list(cache["n_loops_per_seq"]) != ks_mixed:
+                        raise ValueError(
+                            f"cache n_loops_per_seq {cache['n_loops_per_seq']} != forward n_loops {ks_mixed}"
+                        )
+
         cu_list: list[int] | None = None
         attn_doc_mask: torch.Tensor | None = None
         if cu_seqlens is not None:
             if cache is not None:
                 raise ValueError("cu_seqlens cannot be combined with incremental decode cache.")
-            b_sz, t_seq = input_ids.shape
             cu_list = _parse_cu_seqlens(cu_seqlens, seq_len=t_seq, batch_size=b_sz)
             attn_doc_mask = _build_cu_seqlens_attn_mask(cu_list, t_seq, input_ids.device)
 
-        k = int(n_loops if n_loops is not None else getattr(self.config, "n_recurrent_loops", 4))
         use_ckpt = self.gradient_checkpointing if grad_checkpoint is None else bool(grad_checkpoint)
         use_ckpt = use_ckpt and torch.is_grad_enabled() and (cache is None) and (residual_cb is None)
 
         kv_valid_mask: torch.Tensor | None = None
         if cache is not None and cache.get("kv_valid_mask") is not None:
             prev_mask = cache["kv_valid_mask"]
-            b_sz, t_seq = input_ids.shape
             if prev_mask.shape[0] != b_sz:
                 raise ValueError(f"cache kv_valid_mask batch {prev_mask.shape[0]} != input_ids batch {b_sz}")
             kv_valid_mask = torch.cat(
@@ -1412,13 +1614,66 @@ class Dory2ForCausalLM(nn.Module):
             )
 
         state = h_in
-        for t in range(k):
-            state = self._run_recurrent_loop(
+        if ks_mixed is None:
+            for t in range(k_scalar):
+                state = self._run_recurrent_loop(
+                    state,
+                    h_in,
+                    k_scalar,
+                    t,
+                    kv_mode=kv_mode,
+                    cache=cache,
+                    residual_cb=residual_cb,
+                    kv_hook=kv_hook,
+                    kv_valid_mask=kv_valid_mask,
+                    cu_seqlens=cu_list,
+                    attn_mask_override=attn_doc_mask,
+                    use_ckpt=use_ckpt,
+                )
+            xo = self._run_output_block(
                 state,
-                h_in,
-                k,
-                t,
-                kv_mode=kv_mode,
+                k_scalar,
+                cache=cache,
+                residual_cb=residual_cb,
+                kv_hook=kv_hook,
+                kv_valid_mask=kv_valid_mask,
+                cu_seqlens=cu_list,
+                attn_mask_override=attn_doc_mask,
+                use_ckpt=use_ckpt,
+            )
+        else:
+            # Zero-Copy Prefix-Descending Single-Sweep Mixed-Depth Execution:
+            # ks_mixed is sorted non-increasing, so rows with k > t are always contiguous prefix [:m_t].
+            k_max_batch = ks_mixed[0]
+            for t in range(k_max_batch):
+                m_t = 0
+                while m_t < b_sz and ks_mixed[m_t] > t:
+                    m_t += 1
+                if m_t == 0:
+                    break
+                ks_t = ks_mixed[:m_t]
+                mask_t = kv_valid_mask[:m_t] if kv_valid_mask is not None else None
+                next_prefix = self._run_recurrent_loop(
+                    state[:m_t],
+                    h_in[:m_t],
+                    ks_t,
+                    t,
+                    kv_mode=kv_mode,
+                    cache=cache,
+                    residual_cb=residual_cb,
+                    kv_hook=kv_hook,
+                    kv_valid_mask=mask_t,
+                    cu_seqlens=cu_list,
+                    attn_mask_override=attn_doc_mask,
+                    use_ckpt=use_ckpt,
+                )
+                if m_t == b_sz:
+                    state = next_prefix
+                else:
+                    state = torch.cat([next_prefix, state[m_t:]], dim=0)
+            xo = self._run_output_block(
+                state,
+                ks_mixed,
                 cache=cache,
                 residual_cb=residual_cb,
                 kv_hook=kv_hook,
@@ -1428,25 +1683,16 @@ class Dory2ForCausalLM(nn.Module):
                 use_ckpt=use_ckpt,
             )
 
-        xo = self._run_output_block(
-            state,
-            k,
-            cache=cache,
-            residual_cb=residual_cb,
-            kv_hook=kv_hook,
-            kv_valid_mask=kv_valid_mask,
-            cu_seqlens=cu_list,
-            attn_mask_override=attn_doc_mask,
-            use_ckpt=use_ckpt,
-        )
-
-        return self.norm_f(xo)
+        out = self.norm_f(xo)
+        if unperm_idx is not None:
+            out = out.index_select(0, unperm_idx)
+        return out
 
     def forward(
         self,
         input_ids: torch.Tensor,
         *,
-        n_loops: int | None = None,
+        n_loops: int | Sequence[int] | torch.Tensor | None = None,
         kv_mode: str = "per_loop",
         cache: dict[str, Any] | None = None,
         residual_cb: Callable[[int, int, torch.Tensor], None] | None = None,
