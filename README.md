@@ -25,7 +25,12 @@ The macOS backend compiles as a single C11 binary (`dory2-mac`) with runtime MSL
 
 ### `cuda/` (NVIDIA SM75 / SM80 / SM89, C++20 + CUDA)
 
-The CUDA backend builds `libdory_l4.so` for Turing (`sm_75`), Ampere (`sm_80`), and Ada (`sm_89`) GPUs without cuBLAS or cuDNN. It provides precision-strict kernels (`--use_fast_math` omitted on recurrence and reduction units) for Router v2, sparse `ReLU^2` down-projection (`Sp-Union`), `M = 3` GDP decode and Householder `TreeWY` verification, NoPE FlashAttention-2 with paged Q8/Q4 KV, FiLM/LoRA conditioning, FITQ 2.0 weight adaptation, CUDA Graph bucketing, and deterministic split-V sampling. Reference Python modules in `cuda/python/` cover the ctypes bridge (`dory_l4_bridge.py`), Router v2 reference (`router_v2_ref.py`), and `PackLoop` / `DirectEAGLE31Drafter` / `M3TreeWYVerifier` (`eagle3_packloop.py`).
+The CUDA backend builds `libdory_l4.so` for Turing (`sm_75`), Ampere (`sm_80`), and Ada (`sm_89`) GPUs without cuBLAS or cuDNN. It provides precision-strict kernels (`--use_fast_math` omitted on recurrence and reduction units) for Router v2, sparse `ReLU^2` down-projection (`Sp-Union`), `M = 3` GDP decode and Householder `TreeWY` verification, NoPE FlashAttention-2 with paged Q8/Q4 KV, FiLM/LoRA conditioning, FITQ 2.0 weight adaptation, CUDA Graph bucketing, and deterministic split-V sampling. Reference Python modules in `cuda/python/` cover:
+
+- `dory2_torch.py`: standalone pure-PyTorch Dory 2.0 4B implementation (elastic `K in {1, 2, 3, 4}`, `per_loop` / `last_loop` NoPE KV, Order-3 GDP, compact safetensors save/load).
+- `dory2_triton_gdp.py`: fused Triton 3.8.0 Order-3 GDP kernels (`M_wy = 16` IEEE FP32 blockwise WY, 3-tap causal conv1d continuity, fused gated group RMSNorm, and 4K time-tiled backward scan) with exact FP32 PyTorch CPU fallbacks.
+- `sdl_engine.py`: Super Dynamic Looping (SDL) mid-generation per-token/chunk dynamic looping engine with anchor-read-only WY prefix commit, `H13RingBuffer`, upward `1 -> 4` / `2 -> 4` / `1 -> 2` backfill, Mode C Deep-Anchor `K = 2` (`(0, 3) -> (0, 1)`), Mode B (`a = 4` + 3-token conv1d flush grace), `dual_track_k1`, and `ThreeLaneCDBScheduler`.
+- `dory_l4_bridge.py`, `router_v2_ref.py`, and `eagle3_packloop.py`: ctypes bridge, Router v2 reference, and `PackLoop` / `DirectEAGLE31Drafter` / `M3TreeWYVerifier`.
 
 ### `hip_gfx906/` (AMD Radeon Pro VII `gfx906`, 16 GB HBM2)
 
@@ -57,6 +62,12 @@ Router v2 achieved `6/6` (`100%`) recall on prompts that require `K = 4`, with `
 - Weight footprint: `813.4 KB` (FP16)
 - Numerical parity vs FP32 reference: `max_s_err = 5.66e-5`
 - Latency: `176.1 us` (`P = 64`), `508.4 us` (`P = 1024`)
+
+### CUDA `sm_89` (NVIDIA L4) Triton GDP + SDL Dynamic Looping
+
+- Aggregate throughput at `B = 32`: `629 / 436 / 260 tok/s` (`1.69x` speedup)
+- Batch / shrink parity: `0.000000`
+- SDL L0–L4 parity suite: `36/36` on NVIDIA L4 CUDA (`cuda/tests/test_sdl_engine.py`); `35/35` CPU cases passing across `test_dory2_triton_gdp.py` + `test_sdl_engine.py`
 
 ## Build and run
 
@@ -99,6 +110,7 @@ python3 metal/scripts/export_router_v2_d2rt.py --input router_v2.pt --output rou
 cd cuda
 make CUDA_ARCH=auto all          # or CUDA_ARCH=sm_89, sm_80, sm_75, fatbin
 ./tests/verify_sm89_build.sh     # clean SM89 ptxas zero-spill audit + host tests + ctypes check
+pytest -q tests/test_dory2_triton_gdp.py tests/test_sdl_engine.py
 ```
 
 ### AMD Radeon Pro VII (`hip_gfx906/`)
