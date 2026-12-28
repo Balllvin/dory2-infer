@@ -792,6 +792,23 @@ static void format_extra_usage(const dory2_gen_stats_t *gs, const char *lora_nam
     }
 }
 
+static size_t find_last_turn_byte_offset(const char *prompt, size_t plen) {
+    /* Rendered ChatML prompt ends with `<|im_start|>assistant\n...`; the active turn starts at the
+     * preceding `<|im_start|>` marker. */
+    static const char k_tag[] = "<|im_start|>";
+    const size_t tlen = sizeof(k_tag) - 1u;
+    if (!prompt || plen < tlen * 2u) return 0u;
+    size_t hits = 0u;
+    for (size_t i = plen - tlen + 1u; i > 0u; --i) {
+        size_t idx = i - 1u;
+        if (prompt[idx] == '<' && memcmp(prompt + idx, k_tag, tlen) == 0) {
+            hits++;
+            if (hits == 2u) return idx;
+        }
+    }
+    return 0u;
+}
+
 static void handle_completion(d2_req_job_t *job) {
     dory2_server_t *srv = job->srv;
     int fd = job->fd;
@@ -804,7 +821,8 @@ static void handle_completion(d2_req_job_t *job) {
     samp.enable_thinking = false;
     bool stream = false, echo = false;
     bool dynamic_loops = false, is_compaction_turn = false;
-    bool has_lora_field = false;
+    bool has_lora_field = false, has_stratum_override = false;
+    dory2_router_stratum_t stratum_override = DORY2_STRATUM_GENERAL;
     char req_model[256] = "";
     char lora_field[DORY2_LORA_NAME_MAX] = "";
     uint32_t max_tok = 0u, loops_ov = 0u;
@@ -870,6 +888,11 @@ static void handle_completion(d2_req_job_t *job) {
         } else if (strcmp(k, "is_compaction_turn") == 0 || strcmp(k, "is_eocc_turn") == 0) {
             bool cv = false;
             if (dory2_json_parse_bool(&p, end, &cv) && cv) is_compaction_turn = true;
+        } else if (strcmp(k, "router_stratum") == 0) {
+            char st_str[64];
+            if (dory2_json_parse_string(&p, end, st_str, sizeof(st_str), NULL)) {
+                if (dory2_router_parse_stratum(st_str, &stratum_override)) has_stratum_override = true;
+            } else if (!dory2_json_skip_value(&p, end)) { free(prompt); send_err_json(fd, 400, "Bad Request", "bad json"); return; }
         }
         else if (!dory2_json_skip_value(&p, end)) { free(prompt); send_err_json(fd, 400, "Bad Request", "bad json"); return; }
         p = dory2_json_skip_ws(p, end); if (p < end && *p == ',') ++p;
@@ -904,6 +927,9 @@ static void handle_completion(d2_req_job_t *job) {
     if (!is_compaction_turn && dory2_router_detect_compaction_text(prompt, plen)) {
         is_compaction_turn = true;
     }
+    dory2_router_turn_meta_t tmeta;
+    dory2_router_infer_turn_meta_from_text(prompt, plen, (uint32_t)nt, &tmeta);
+    if (has_stratum_override) tmeta.stratum = stratum_override;
     free(prompt);
 
     if (stream) {
@@ -916,6 +942,12 @@ static void handle_completion(d2_req_job_t *job) {
     greq.prompt_toks = ptoks; greq.prompt_len = nt; greq.sampling = samp;
     greq.loops_override = loops_ov; greq.max_tokens_opt = max_tok;
     greq.dynamic_loops = dynamic_loops; greq.is_compaction_turn = is_compaction_turn;
+    greq.router_is_post_tool_error = tmeta.is_post_tool_error;
+    greq.router_is_retry_after_fail = tmeta.is_retry_after_fail;
+    greq.router_has_traceback = tmeta.has_traceback;
+    greq.router_turn_idx = tmeta.turn_idx;
+    greq.router_turn_start_idx = tmeta.turn_start_idx;
+    greq.router_stratum = (uint32_t)tmeta.stratum;
     greq.lora_id = lora_id; greq.lora_explicit = true;
     greq.cancel_flag = &job->cancel_flag; greq.priority = job->priority;
     greq.no_cache_prompt = job->no_cache;
@@ -1027,7 +1059,8 @@ static void handle_chat_or_responses(d2_req_job_t *job, bool is_responses) {
     bool has_tools = false;
     bool dynamic_loops = false, loops_explicit = false;
     bool effort_auto = false, is_compaction_turn = false;
-    bool has_lora_field = false;
+    bool has_lora_field = false, has_stratum_override = false;
+    dory2_router_stratum_t stratum_override = DORY2_STRATUM_GENERAL;
     char req_model[256] = "";
     char lora_field[DORY2_LORA_NAME_MAX] = "";
     uint32_t max_tok = 0u, loops_ov = 0u, effort_loops = 0u;
@@ -1100,6 +1133,14 @@ static void handle_chat_or_responses(d2_req_job_t *job, bool is_responses) {
         } else if (strcmp(k, "is_compaction_turn") == 0 || strcmp(k, "is_eocc_turn") == 0) {
             bool cv = false;
             if (dory2_json_parse_bool(&p, end, &cv) && cv) is_compaction_turn = true;
+        } else if (strcmp(k, "router_stratum") == 0) {
+            char st_str[64];
+            if (dory2_json_parse_string(&p, end, st_str, sizeof(st_str), NULL)) {
+                if (dory2_router_parse_stratum(st_str, &stratum_override)) has_stratum_override = true;
+            } else if (!dory2_json_skip_value(&p, end)) {
+                send_err_json(fd, 400, "Bad Request", "bad json");
+                return;
+            }
         } else if (strcmp(k, "turn_type") == 0) {
             char tt[64];
             if (dory2_json_parse_string(&p, end, tt, sizeof(tt), NULL)) {
@@ -1154,6 +1195,20 @@ static void handle_chat_or_responses(d2_req_job_t *job, bool is_responses) {
     if (!is_compaction_turn && dory2_router_detect_compaction_text(prompt, plen)) {
         is_compaction_turn = true;
     }
+    dory2_router_turn_meta_t tmeta;
+    dory2_router_infer_turn_meta_from_json(body, job->body_len, has_tools, (uint32_t)nt, &tmeta);
+    if (has_stratum_override) tmeta.stratum = stratum_override;
+    if (tmeta.turn_idx > 0u && nt > 1u) {
+        size_t boff = find_last_turn_byte_offset(prompt, plen);
+        if (boff > 0u && boff < plen) {
+            dory2_token_t *pref_toks = (dory2_token_t *)malloc((boff + 64u) * sizeof(dory2_token_t));
+            size_t pref_nt = 0u;
+            if (pref_toks && dory2_tokenizer_encode(tok, prompt, boff, true, pref_toks, boff + 64u, &pref_nt) == DORY2_OK) {
+                if (pref_nt < nt) tmeta.turn_start_idx = (uint32_t)pref_nt;
+            }
+            free(pref_toks);
+        }
+    }
     bool prompt_opens_think = (plen >= 8u && memcmp(prompt + plen - 8u, "<think>\n", 8u) == 0);
     free(prompt);
 
@@ -1179,6 +1234,12 @@ static void handle_chat_or_responses(d2_req_job_t *job, bool is_responses) {
     greq.prompt_toks = ptoks; greq.prompt_len = nt; greq.sampling = samp;
     greq.loops_override = loops_ov; greq.max_tokens_opt = max_tok;
     greq.dynamic_loops = dynamic_loops; greq.is_compaction_turn = is_compaction_turn;
+    greq.router_is_post_tool_error = tmeta.is_post_tool_error;
+    greq.router_is_retry_after_fail = tmeta.is_retry_after_fail;
+    greq.router_has_traceback = tmeta.has_traceback;
+    greq.router_turn_idx = tmeta.turn_idx;
+    greq.router_turn_start_idx = tmeta.turn_start_idx;
+    greq.router_stratum = (uint32_t)tmeta.stratum;
     greq.lora_id = lora_id; greq.lora_explicit = true;
     greq.cancel_flag = &job->cancel_flag; greq.priority = job->priority;
     greq.no_cache_prompt = job->no_cache;

@@ -21,7 +21,7 @@ static void usage(const char *prog) {
         "  --host <addr>            Listen host (default: 127.0.0.1)\n"
         "  --port <port>            Listen port (default: 18220)\n"
         "  --loops <1|2|4|dynamic>  Recurrent loops or dynamic turn-level routing (default: 4)\n"
-        "  --router <path.d2rt>     ContextEMADory2Router v2 binary (.d2rt) for dynamic loops\n"
+        "  --router <path.d2rt>     D2RT v1 (EMA) or v3 (CORN Multi-Scale) binary for dynamic loops\n"
         "  --router-tau-12 <f>      Override router K=1->K=2 threshold (default from .d2rt)\n"
         "  --router-tau-24 <f>      Override router K=2->K=4 threshold (default from .d2rt)\n"
         "  --kv-mode <mode>         per_loop | last_loop | asym_loop (default: per_loop)\n"

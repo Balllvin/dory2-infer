@@ -75,6 +75,9 @@ all: engine cpu-lib tools metallib
 $(OBJ_DIR) $(BUILD_DIR)/air $(BUILD_DIR)/tools:
 	@$(MKDIR_P) $@
 
+$(OBJ_DIR)/dory2_router.o: $(SRC_DIR)/dory2_router.c | $(OBJ_DIR)
+	$(CC) $(CFLAGS) -ffp-contract=off -c $< -o $@
+
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c | $(OBJ_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 

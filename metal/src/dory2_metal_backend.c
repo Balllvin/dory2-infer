@@ -2250,12 +2250,27 @@ typedef enum d2_fwd_phase {
 typedef struct d2_dyn_route_hook {
     uint32_t                 prompt_len;
     bool                     is_compaction_turn;
+    dory2_router_turn_meta_t turn_meta;
     bool                     allow_direct_k2;
     bool                     loop_draft_available;
     dory2_router_score_out_t score;
     dory2_router_decision_t  decision;
     bool                     routed;
 } d2_dyn_route_hook_t;
+
+static dory2_router_turn_meta_t req_to_router_turn_meta(const dory2_gen_request_t *req) {
+    dory2_router_turn_meta_t tm;
+    memset(&tm, 0, sizeof(tm));
+    if (!req) return tm;
+    tm.is_post_tool_error  = req->router_is_post_tool_error;
+    tm.is_retry_after_fail = req->router_is_retry_after_fail;
+    tm.has_traceback       = req->router_has_traceback;
+    tm.turn_idx            = req->router_turn_idx;
+    tm.turn_start_idx      = req->router_turn_start_idx;
+    tm.prompt_len          = (uint32_t)req->prompt_len;
+    tm.stratum             = (dory2_router_stratum_t)req->router_stratum;
+    return tm;
+}
 
 static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_token_t *toks,
                                           const int32_t *pos_in, const uint32_t *slot_ids_in,
@@ -2997,15 +3012,16 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
             }
             double t_rt0 = dory2_now_ms();
             const float *h13_ptr = (const float *)dory2_metal_buf_ptr(b->s_h_in);
-            st = dory2_router_score(b->router, h13_ptr, M, &dyn_hook_opt->score, NULL, NULL);
+            st = dory2_router_score_ex(b->router, h13_ptr, M, &dyn_hook_opt->turn_meta, &dyn_hook_opt->score);
             if (st != DORY2_OK) return st;
-            st = dory2_router_decide(b->router, &dyn_hook_opt->score,
-                                     dyn_hook_opt->prompt_len,
-                                     dyn_hook_opt->is_compaction_turn,
-                                     dyn_hook_opt->allow_direct_k2,
-                                     dyn_hook_opt->loop_draft_available,
-                                     b->cfg.loops,
-                                     &dyn_hook_opt->decision);
+            st = dory2_router_decide_ex(b->router, &dyn_hook_opt->score,
+                                        dyn_hook_opt->prompt_len,
+                                        dyn_hook_opt->is_compaction_turn,
+                                        &dyn_hook_opt->turn_meta,
+                                        dyn_hook_opt->allow_direct_k2,
+                                        dyn_hook_opt->loop_draft_available,
+                                        b->cfg.loops,
+                                        &dyn_hook_opt->decision);
             if (st != DORY2_OK) return st;
             dyn_hook_opt->decision.router_ms = dory2_now_ms() - t_rt0;
             dyn_hook_opt->routed = true;
@@ -4351,6 +4367,7 @@ static void *sched_worker_main(void *arg) {
                     memset(&hook, 0, sizeof(hook));
                     hook.prompt_len = sl->prompt_len;
                     hook.is_compaction_turn = sl->sr->req->is_compaction_turn;
+                    hook.turn_meta = req_to_router_turn_meta(sl->sr->req);
                     hook.allow_direct_k2 = true;
                     hook.loop_draft_available = false;
                     st = run_forward_exec_ex(b, sl->sr->req->prompt_toks, pf_pos, &sl->slot_id, pf_kvl,
@@ -4372,8 +4389,10 @@ static void *sched_worker_main(void *arg) {
                     if (!h13_all) {
                         st = DORY2_ERR_NOMEM;
                     } else {
+                        dory2_router_turn_meta_t tmeta = req_to_router_turn_meta(sl->sr->req);
+                        uint32_t t_start = (tmeta.turn_start_idx < sl->prompt_len) ? tmeta.turn_start_idx : (sl->prompt_len - 1u);
                         dory2_router_stream_t rstream;
-                        dory2_router_stream_init(&rstream, b->router);
+                        dory2_router_stream_init_ex(&rstream, b->router, t_start);
                         uint32_t exact_win = dory2_router_exact_window(b->router);
                         uint32_t route_start = (sl->prompt_len > exact_win) ? (sl->prompt_len - exact_win) : 0u;
                         double rt_ms_acc = 0.0;
@@ -4403,10 +4422,11 @@ static void *sched_worker_main(void *arg) {
                             dory2_router_score_out_t rscore;
                             dory2_router_decision_t rdec;
                             double t_r0 = dory2_now_ms();
-                            st = dory2_router_stream_finish(b->router, &rstream, &rscore);
+                            st = dory2_router_stream_finish_ex(b->router, &rstream, &tmeta, &rscore);
                             if (st == DORY2_OK) {
-                                st = dory2_router_decide(b->router, &rscore, sl->prompt_len,
-                                                         sl->sr->req->is_compaction_turn, true, false, b->cfg.loops, &rdec);
+                                st = dory2_router_decide_ex(b->router, &rscore, sl->prompt_len,
+                                                            sl->sr->req->is_compaction_turn, &tmeta,
+                                                            true, false, b->cfg.loops, &rdec);
                             }
                             rt_ms_acc += dory2_now_ms() - t_r0;
                             if (st == DORY2_OK) {
@@ -4947,10 +4967,22 @@ dory2_status_t dory2_mac_backend_init(dory2_mac_backend_t **out, const dory2_mac
                 goto fail;
             }
         }
-        fprintf(stderr, "[dory2_mac] loaded Router v2 (.d2rt): d=%u r=%u C=%u dtype=%u tau=(%.3f, %.3f) hard_pin=%u exact_win=%u\n",
-                rh->d_model, rh->bottleneck_dim, rh->n_classes, rh->dtype,
-                (double)dory2_router_tau_12(b->router), (double)dory2_router_tau_24(b->router),
-                rh->hard_pin_ctx_tokens, dory2_router_exact_window(b->router));
+        const dory2_d2rt_v3_header_t *vh = dory2_router_v3_header(b->router);
+        if (vh) {
+            fprintf(stderr,
+                    "[dory2_mac] loaded Router v3 CORN (.d2rt): d=%u r=%u b=%u meta=%u dtype=%u "
+                    "hc=(%.3f,%.3f) mt=(%.3f,%.3f) gn=(%.3f,%.3f) hard_pin=%u\n",
+                    vh->d_model, vh->rank, vh->bottleneck_dim, vh->meta_dim, vh->dtype,
+                    (double)vh->t1_hard_code, (double)vh->t4_hard_code,
+                    (double)vh->t1_multi_turn, (double)vh->t4_multi_turn,
+                    (double)vh->t1_general, (double)vh->t4_general,
+                    vh->hard_pin_ctx_tokens);
+        } else {
+            fprintf(stderr, "[dory2_mac] loaded Router v2 (.d2rt): d=%u r=%u C=%u dtype=%u tau=(%.3f, %.3f) hard_pin=%u exact_win=%u\n",
+                    rh->d_model, rh->bottleneck_dim, rh->n_classes, rh->dtype,
+                    (double)dory2_router_tau_12(b->router), (double)dory2_router_tau_24(b->router),
+                    rh->hard_pin_ctx_tokens, dory2_router_exact_window(b->router));
+        }
     }
 
     b->model_compat_hash = dory2_hash128_bytes(b->cfg.model_path, strlen(b->cfg.model_path), UINT64_C(0xD0220001)).lo;
@@ -5863,6 +5895,7 @@ dory2_status_t dory2_mac_generate_batch(dory2_mac_backend_t *b, const dory2_gen_
             memset(&hook, 0, sizeof(hook));
             hook.prompt_len = ch;
             hook.is_compaction_turn = reqs[i].is_compaction_turn;
+            hook.turn_meta = req_to_router_turn_meta(&reqs[i]);
             hook.allow_direct_k2 = true;
             hook.loop_draft_available = false;
             st = run_forward_exec_ex(b, reqs[i].prompt_toks, b->host_pos_arr, &sl->slot_id, b->host_kvl_arr,
@@ -5877,12 +5910,15 @@ dory2_status_t dory2_mac_generate_batch(dory2_mac_backend_t *b, const dory2_gen_
             dory2_kv_pool_set_slot_namespace(b->kv_pool, sl->slot_id, slot_ns_hash(b, sl->lora_id, sl->loops));
             (void)dory2_kv_pool_commit_tokens(b->kv_pool, sl->slot_id, reqs[i].prompt_toks, 0, ch);
         } else if (b_want_dyn && !b_hard_pinned) {
-            /* Multi-chunk dynamic prompt (max_m < P < hard_pin): Pass 1 Prelude + O(1) tail router -> Pass 2 Core+Coda. */
+            /* Multi-chunk dynamic prompt (max_m < P < hard_pin): Pass 1 Prelude + streaming router -> Pass 2 Core+Coda. */
             const uint32_t H = b->geom.hidden_size;
             float *h13_all = (float *)malloc(reqs[i].prompt_len * H * sizeof(float));
             if (!h13_all) { st = DORY2_ERR_NOMEM; goto cleanup; }
+            dory2_router_turn_meta_t tmeta = req_to_router_turn_meta(&reqs[i]);
+            uint32_t t_start = (tmeta.turn_start_idx < (uint32_t)reqs[i].prompt_len)
+                             ? tmeta.turn_start_idx : ((uint32_t)reqs[i].prompt_len - 1u);
             dory2_router_stream_t rstream;
-            dory2_router_stream_init(&rstream, b->router);
+            dory2_router_stream_init_ex(&rstream, b->router, t_start);
             uint32_t exact_win = dory2_router_exact_window(b->router);
             uint32_t route_start = (reqs[i].prompt_len > exact_win) ? ((uint32_t)reqs[i].prompt_len - exact_win) : 0u;
             double rt_ms_acc = 0.0;
@@ -5911,10 +5947,11 @@ dory2_status_t dory2_mac_generate_batch(dory2_mac_backend_t *b, const dory2_gen_
                 dory2_router_score_out_t rscore;
                 dory2_router_decision_t rdec;
                 double t_rf0 = dory2_now_ms();
-                st = dory2_router_stream_finish(b->router, &rstream, &rscore);
+                st = dory2_router_stream_finish_ex(b->router, &rstream, &tmeta, &rscore);
                 if (st == DORY2_OK) {
-                    st = dory2_router_decide(b->router, &rscore, (uint32_t)reqs[i].prompt_len,
-                                             reqs[i].is_compaction_turn, true, false, b->cfg.loops, &rdec);
+                    st = dory2_router_decide_ex(b->router, &rscore, (uint32_t)reqs[i].prompt_len,
+                                                reqs[i].is_compaction_turn, &tmeta,
+                                                true, false, b->cfg.loops, &rdec);
                 }
                 rt_ms_acc += dory2_now_ms() - t_rf0;
                 if (st == DORY2_OK) {

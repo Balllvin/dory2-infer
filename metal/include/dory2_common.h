@@ -542,6 +542,12 @@ typedef struct dory2_gen_request {
     double                      reported_tool_time_s;
     bool                        dynamic_loops;      /* true -> auto/dynamic turn-level routing */
     bool                        is_compaction_turn; /* true -> hard architectural K=4 pin */
+    bool                        router_is_post_tool_error;
+    bool                        router_is_retry_after_fail;
+    bool                        router_has_traceback;
+    uint32_t                    router_turn_idx;
+    uint32_t                    router_turn_start_idx;
+    uint32_t                    router_stratum;     /* dory2_router_stratum_t (0=general, 1=hard_code, 2=multi_turn_terminal) */
     int32_t                     lora_id;            /* -1 = base, 0..n-1 = active adapter (when lora_explicit) */
     bool                        lora_explicit;      /* false = use backend default adapter (or base if none) */
     void                      (*on_done)(void *ctx, dory2_status_t st, const struct dory2_gen_stats *stats);

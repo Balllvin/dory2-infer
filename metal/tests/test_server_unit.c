@@ -44,6 +44,12 @@ typedef struct mock_backend {
     double decode_s;
     bool last_dynamic_loops;
     bool last_is_compaction;
+    bool last_post_tool_error;
+    bool last_retry_after_fail;
+    bool last_has_traceback;
+    uint32_t last_turn_idx;
+    uint32_t last_turn_start_idx;
+    uint32_t last_stratum;
     uint32_t last_loops_override;
     uint32_t mock_routed_loops;
     float mock_router_score;
@@ -62,6 +68,12 @@ static dory2_status_t mock_generate(
     mb->generate_calls++;
     mb->last_dynamic_loops = req->dynamic_loops;
     mb->last_is_compaction = req->is_compaction_turn;
+    mb->last_post_tool_error = req->router_is_post_tool_error;
+    mb->last_retry_after_fail = req->router_is_retry_after_fail;
+    mb->last_has_traceback = req->router_has_traceback;
+    mb->last_turn_idx = req->router_turn_idx;
+    mb->last_turn_start_idx = req->router_turn_start_idx;
+    mb->last_stratum = req->router_stratum;
     mb->last_loops_override = req->loops_override;
     mb->last_lora_id = req->lora_id;
     mb->last_lora_explicit = req->lora_explicit;
@@ -411,7 +423,35 @@ int main(void) {
         CHECK(mb.last_dynamic_loops == true && mb.last_is_compaction == true);
         free(resp);
 
-        printf("PASS: server dynamic routing (loops:auto, reasoning_effort:auto, compaction pin, dory_routed_loops/score)\n");
+        /* Multi-turn tool error + traceback metadata propagation */
+        const char *req_tool_err =
+            "{\"messages\":["
+            "{\"role\":\"user\",\"content\":\"fix pytest\"},"
+            "{\"role\":\"assistant\",\"content\":\"running pytest\"},"
+            "{\"role\":\"tool\",\"content\":\"exit code: 1\\nTraceback (most recent call last):\\nAssertionError: fail\"}"
+            "],\"loops\":\"auto\",\"stream\":false}";
+        resp = http_post(cfg.port, "/v1/chat/completions", req_tool_err, &rlen);
+        CHECK(strstr(resp, "HTTP/1.1 200 OK") != NULL);
+        CHECK(mb.last_turn_idx == 1u && mb.last_post_tool_error == true &&
+              mb.last_retry_after_fail == true && mb.last_has_traceback == true &&
+              mb.last_turn_start_idx > 0u && mb.last_stratum == 2u);
+        free(resp);
+
+        /* Clean multi-turn tool output (exit code: 0 + empty stderr:\n) must NOT flag tool error */
+        const char *req_tool_ok =
+            "{\"messages\":["
+            "{\"role\":\"user\",\"content\":\"list files\"},"
+            "{\"role\":\"assistant\",\"content\":\"running ls\"},"
+            "{\"role\":\"tool\",\"content\":\"exit code: 0\\nstderr:\\n\\nREADME.md\"}"
+            "],\"loops\":\"auto\",\"stream\":false}";
+        resp = http_post(cfg.port, "/v1/chat/completions", req_tool_ok, &rlen);
+        CHECK(strstr(resp, "HTTP/1.1 200 OK") != NULL);
+        CHECK(mb.last_turn_idx == 1u && mb.last_post_tool_error == false &&
+              mb.last_retry_after_fail == false && mb.last_has_traceback == false &&
+              mb.last_stratum == 2u);
+        free(resp);
+
+        printf("PASS: server dynamic routing (loops:auto, reasoning_effort:auto, compaction pin, v3 turn-meta propagation)\n");
     }
 
     /* Test 4: Multi-adapter hot-loading (/v1/models, model:adapter suffix, lora_adapter field, 400 unknown, default compat) */
