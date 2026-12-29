@@ -1090,6 +1090,49 @@ class SDLEngine:
             w_flush_tail_keep=int(w_flush_tail_keep),
         )
 
+    @torch.no_grad()
+    def prefill(
+        self,
+        request_id: str,
+        prompt_ids: torch.Tensor | Sequence[int],
+        *,
+        initial_k: int = 1,
+        deesc_mode: str = "mode_b",
+        mode_b_anchor_loop: int = 4,
+        anchor_slot: int | None = None,
+        ring_capacity: int | None = None,
+    ) -> tuple[SDLRequestState, torch.Tensor]:
+        """Prefill a full prompt in one parallel forward pass, buffering `h_13` whenever `initial_k < 4`."""
+        if isinstance(prompt_ids, torch.Tensor):
+            inp = prompt_ids.to(device=self.device, dtype=torch.long)
+            if inp.dim() == 1:
+                inp = inp.unsqueeze(0)
+        else:
+            inp = torch.tensor([[int(t) for t in prompt_ids]], dtype=torch.long, device=self.device)
+        t_prompt = int(inp.shape[1])
+        cap = max(self.ring_capacity if ring_capacity is None else int(ring_capacity), t_prompt + 64)
+        req = self.create_request(
+            request_id=request_id,
+            initial_k=initial_k,
+            deesc_mode=deesc_mode,
+            mode_b_anchor_loop=mode_b_anchor_loop,
+            anchor_slot=anchor_slot,
+            ring_capacity=cap,
+        )
+        h_in = self._run_prelude_token(req, inp)
+        req.seq_len += t_prompt
+        _, logits = self._run_core_and_coda_once(
+            h_in,
+            k=req.active_k,
+            cache=req.active_cache,
+            run_lm_head=True,
+            req_for_diag=req,
+        )
+        assert logits is not None
+        if req.active_k == 4:
+            req.k4_anchor_pos = req.seq_len
+        return req, logits[:, -1, :]
+
     def _snapshot_k4_anchors(self, req: SDLRequestState, *, include_pass2: bool = False) -> None:
         """Snapshot Pass-1 (and optionally Pass-2) Core + Coda states as exact K=4 anchor."""
         loops_to_save = (0, 1) if include_pass2 else (0,)
@@ -1444,8 +1487,9 @@ class SDLEngine:
         *,
         after_think_close: bool = True,
         force_immediate: bool = False,
+        target_k: int | None = None,
     ) -> dict[str, Any]:
-        """Downward de-escalation (`K=4 -> K_down`) across all pluggable modes.
+        """Downward de-escalation (`K=4 -> K_down` or `K=2 -> K=1`) across all pluggable modes.
 
         Modes:
           - `mode_c_k2`: Winning Deep-Anchor `K=2` `(0, 3) -> (0, 1)` transfer: copies `K=4`
@@ -1459,12 +1503,57 @@ class SDLEngine:
             Coda `conv_state`).
           - `dual_track_k1`: Exact 1-pass `K=1` Chunkwise WY sync over staged `h_13` into the
             17-slot `K=1` track, then switch active Core+Coda to the `K=1` track.
+
+        When `target_k=1` is requested while already in `K=2`, steps down cleanly `K=2 -> K=1`
+        via CoW-seeding Pass 0 from Pass 1 while preserving the original `K=4` anchor slots
+        and buffered `h13_ring` intact for exact future `1 -> 4` re-escalation.
         """
         if req.active_k == 1:
             return {"deescalated": False, "reason": "already_k1", "active_k": 1}
 
+        eff_mode = req.deesc_mode
+        if target_k == 2 and req.active_k == 4 and eff_mode not in ("mode_c_k2", "mode_c_k2_native"):
+            eff_mode = "mode_c_k2"
+        elif target_k == 1 and eff_mode in ("mode_c_k2", "mode_c_k2_native"):
+            eff_mode = "mode_b"
+
+        # Stepping K=2 -> K=1: preserve existing K=4 anchors & h13_ring untouched!
+        if req.active_k == 2 and (target_k == 1 or eff_mode in ("mode_b", "dual_track_k1")):
+            if eff_mode == "mode_b" and after_think_close and not force_immediate:
+                if req.grace_tokens_remaining <= 0 and not req.pending_deesc_request:
+                    req.grace_tokens_remaining = SDL_CONV_TAPS
+                    req.pending_deesc_request = True
+                if req.grace_tokens_remaining > 0:
+                    return {
+                        "deescalated": False,
+                        "reason": "conv1d_grace_window",
+                        "grace_tokens_remaining": req.grace_tokens_remaining,
+                        "active_k": req.active_k,
+                    }
+            req.pending_deesc_request = False
+            for i in self.core_gdp_indices:
+                src = req.active_cache["gdp"].get((i, 1))
+                if src is not None:
+                    req.active_cache["gdp"][(i, 0)] = _clone_gdp_slot(src)
+            for i in self.core_attn_indices:
+                src = req.active_cache["attn"].get((i, 1))
+                if src is not None:
+                    req.active_cache["attn"][(i, 0)] = _clone_attn_slot(src)
+            req.active_k = 1
+            req.mode_b_active = True
+            req.mode_b_kv_alias_loop = 1
+            req.mode_c_deep_anchor_active = False
+            req.deesc_count += 1
+            return {
+                "deescalated": True,
+                "mode": "mode_b_from_k2",
+                "active_k": 1,
+                "anchor_slot": 1,
+                "anchor_loop": 2,
+            }
+
         # Mandatory 3-token conv1d flush grace window after `</think>` for Mode B (default on)
-        if req.deesc_mode == "mode_b" and after_think_close and not force_immediate:
+        if eff_mode == "mode_b" and after_think_close and not force_immediate:
             if req.grace_tokens_remaining <= 0 and not req.pending_deesc_request:
                 req.grace_tokens_remaining = SDL_CONV_TAPS  # 3 flush tokens
                 req.pending_deesc_request = True
@@ -1477,12 +1566,12 @@ class SDLEngine:
                 }
 
         # Always snapshot exact K=4 anchors BEFORE mutating active Core/Coda under lower K!
-        include_p2 = req.deesc_mode in ("mode_c_k2", "mode_c_k2_native")
+        include_p2 = eff_mode in ("mode_c_k2", "mode_c_k2_native")
         self._snapshot_k4_anchors(req, include_pass2=include_p2)
         req.h13_ring.clear()
         req.pending_deesc_request = False
 
-        if req.deesc_mode == "mode_b":
+        if eff_mode == "mode_b":
             t_anchor = min(req.mode_b_anchor_slot, req.active_k - 1)
             # CoW-seed Core S_1 <- S_a (11 slots) and alias KV reads to deep slot a (3 slots)
             # Deep slots t=1..3 remain untouched at k4_anchor_pos for exact future re-escalation!
@@ -1508,7 +1597,7 @@ class SDLEngine:
                 "anchor_loop": t_anchor + 1,
             }
 
-        if req.deesc_mode == "dual_track_k1":
+        if eff_mode == "dual_track_k1":
             synced = self._resync_dual_track_k1(req)
             for i in self.core_gdp_indices:
                 if (i, 0) in req.dual_track_k1_gdp:
@@ -1534,7 +1623,7 @@ class SDLEngine:
                 "resynced_tokens": synced,
             }
 
-        if req.deesc_mode == "mode_c_k2":
+        if eff_mode == "mode_c_k2":
             # Winning Arm 4b Deep-Anchor K=2 transfer: copy K=4 Pass 0 & Pass 3 into K=2 Pass 0 & Pass 1
             # ((0, 3) -> (0, 1)). Pass 0 is already in place; CoW-copy Pass 3 -> Pass 1 while keeping
             # Pass 3 untouched and original Pass-0/Pass-1 preserved in slot_shadow_core_{gdp,attn}!
@@ -1833,6 +1922,11 @@ class StructuralFSM:
         closed_delim_ids: Sequence[int] = (),
         post_tool_pin_tokens: int = 24,
         think_flush_tokens: int = SDL_CONV_TAPS,
+        pin_think_body: bool = True,
+        pin_json_braces: bool = True,
+        pin_json_only_in_tool_call: bool = False,
+        disable_pins_after_think: bool = False,
+        allow_think_deesc: bool = False,
     ) -> None:
         if not (16 <= post_tool_pin_tokens <= 32):
             raise ValueError(f"post_tool_pin_tokens must be in [16, 32], got {post_tool_pin_tokens}")
@@ -1845,6 +1939,11 @@ class StructuralFSM:
         self.closed_delim_ids = frozenset(int(x) for x in closed_delim_ids)
         self.post_tool_pin_tokens = int(post_tool_pin_tokens)
         self.think_flush_tokens = int(think_flush_tokens)
+        self.pin_think_body = bool(pin_think_body)
+        self.pin_json_braces = bool(pin_json_braces)
+        self.pin_json_only_in_tool_call = bool(pin_json_only_in_tool_call)
+        self.disable_pins_after_think = bool(disable_pins_after_think)
+        self.allow_think_deesc = bool(allow_think_deesc)
         self.reset()
 
     def reset(self) -> None:
@@ -1854,6 +1953,15 @@ class StructuralFSM:
         self.in_tool_call: bool = False
         self.json_depth: int = 0
         self.post_tool_remaining: int = 0
+
+    def reset_for_generation(self, *, in_think: bool = False) -> None:
+        """Reset all prompt-side structural state cleanly at the assistant generation boundary.
+
+        Prevents code fences or unmatched `{` in the user prompt from permanently pinning
+        generated tokens to `K=4`.
+        """
+        self.reset()
+        self.in_think = bool(in_think)
 
     def on_tool_output_end(self) -> None:
         """Arm the mandatory `16..32`-token post-tool-output `K=4` pin."""
@@ -1886,30 +1994,50 @@ class StructuralFSM:
             self.in_tool_call = False
             on_special_boundary = True
 
-        if tid in self.json_open_ids:
-            self.json_depth += 1
-            on_special_boundary = True
-        elif tid in self.json_close_ids:
-            self.json_depth = max(0, self.json_depth - 1)
-            on_special_boundary = True
-
-        pin_k4 = (
-            on_special_boundary
-            or self.in_think
-            or self.in_tool_call
-            or (self.json_depth > 0)
-            or (self.post_tool_remaining > 0)
-            or (self.think_flush_remaining > 0)
+        track_json = self.pin_json_braces and (
+            (not self.pin_json_only_in_tool_call) or self.in_tool_call
         )
+        if track_json:
+            if tid in self.json_open_ids:
+                self.json_depth += 1
+                on_special_boundary = True
+            elif tid in self.json_close_ids:
+                self.json_depth = max(0, self.json_depth - 1)
+                on_special_boundary = True
 
-        # Downward de-escalation arms strictly AFTER `</think> + 3` flush tokens AND at a closed delimiter
-        is_closed_delim = (tid in self.closed_delim_ids) or (tid in self.json_close_ids)
-        deesc_armed = (
-            (not pin_k4)
+        post_think_unpinned = (
+            self.disable_pins_after_think
             and self.saw_think_close
             and (self.think_flush_remaining == 0)
-            and is_closed_delim
+            and (not self.in_tool_call)
+            and (self.post_tool_remaining == 0)
         )
+        if post_think_unpinned:
+            pin_k4 = False
+        else:
+            pin_k4 = (
+                on_special_boundary
+                or (self.pin_think_body and self.in_think)
+                or self.in_tool_call
+                or (self.pin_json_braces and self.json_depth > 0)
+                or (self.post_tool_remaining > 0)
+                or (self.think_flush_remaining > 0)
+            )
+
+        is_closed_delim = (tid in self.closed_delim_ids) or (tid in self.json_close_ids)
+        if self.allow_think_deesc:
+            # Bidirectional probe-driven mode: arm cool-down whenever unpinned (both mid-<think>
+            # and post-</think> once flush completes) so the dual-tap probe drives transitions!
+            deesc_armed = (not pin_k4) and (self.think_flush_remaining == 0)
+        else:
+            # Strict hybrid mode: arm downward de-escalation strictly AFTER `</think> + flush`
+            # at a closed delimiter.
+            deesc_armed = (
+                (not pin_k4)
+                and self.saw_think_close
+                and (self.think_flush_remaining == 0)
+                and is_closed_delim
+            )
 
         flags = (
             1.0 if pin_k4 else 0.0,
@@ -2093,8 +2221,11 @@ class AsymmetricHysteresisController:
         *,
         d_min: int = 8,
         tau_up: float = 0.65,
+        tau_gt1: float | None = None,
+        allow_k2: bool = False,
         esc_confirm: int = 2,
         tau_down: float = 0.25,
+        tau_down_gt1: float | None = None,
         cos_converge_min: float = 0.96,
         alpha_med: float = 0.35,
         alpha_slow: float = 0.12,
@@ -2106,8 +2237,11 @@ class AsymmetricHysteresisController:
     ) -> None:
         self.d_min = int(d_min)
         self.tau_up = float(tau_up)
+        self.tau_gt1 = None if tau_gt1 is None else float(tau_gt1)
+        self.allow_k2 = bool(allow_k2)
         self.esc_confirm = int(esc_confirm)
         self.tau_down = float(tau_down)
+        self.tau_down_gt1 = None if tau_down_gt1 is None else float(tau_down_gt1)
         self.cos_converge_min = float(cos_converge_min)
         self.alpha_med = float(alpha_med)
         self.alpha_slow = float(alpha_slow)
@@ -2122,8 +2256,13 @@ class AsymmetricHysteresisController:
         self.current_k: int = int(initial_k)
         self.s_med: float = 0.0
         self.s_slow: float = 0.0
+        self.s_med_gt1: float = 0.0
+        self.s_slow_gt1: float = 0.0
+        self.s_med_eq4: float = 0.0
+        self.s_slow_eq4: float = 0.0
         self.dwell_tokens: int = 0
         self.esc_streak: int = 0
+        self.esc_k2_streak: int = 0
         self.cooldown_remaining: int = 0
         self._initialized: bool = False
 
@@ -2136,14 +2275,24 @@ class AsymmetricHysteresisController:
         cos_h37_3_4: float = 1.0,
         unbackfilled_len: int = 0,
     ) -> HysteresisDecision:
-        score = float(max(p_gt1, p_eq4))
+        pg1 = float(p_gt1)
+        pq4 = float(p_eq4)
+        score = max(pg1, pq4)
         if not self._initialized:
             self.s_med = score
             self.s_slow = score
+            self.s_med_gt1 = pg1
+            self.s_slow_gt1 = pg1
+            self.s_med_eq4 = pq4
+            self.s_slow_eq4 = pq4
             self._initialized = True
         else:
             self.s_med = self.alpha_med * score + (1.0 - self.alpha_med) * self.s_med
             self.s_slow = self.alpha_slow * score + (1.0 - self.alpha_slow) * self.s_slow
+            self.s_med_gt1 = self.alpha_med * pg1 + (1.0 - self.alpha_med) * self.s_med_gt1
+            self.s_slow_gt1 = self.alpha_slow * pg1 + (1.0 - self.alpha_slow) * self.s_slow_gt1
+            self.s_med_eq4 = self.alpha_med * pq4 + (1.0 - self.alpha_med) * self.s_med_eq4
+            self.s_slow_eq4 = self.alpha_slow * pq4 + (1.0 - self.alpha_slow) * self.s_slow_eq4
 
         self.dwell_tokens += 1
         if self.cooldown_remaining > 0:
@@ -2155,32 +2304,100 @@ class AsymmetricHysteresisController:
                 self.current_k = 4
                 self.dwell_tokens = 0
                 self.esc_streak = 0
+                self.esc_k2_streak = 0
                 action = "fsm_pin"
-        elif self.current_k < 4:
-            eff_tau_up = self.tau_up + (self.delta_lock if self.cooldown_remaining > 0 else 0.0)
-            if self.s_med >= eff_tau_up:
-                self.esc_streak += 1
-            else:
-                self.esc_streak = 0
+        elif self.tau_gt1 is None and not self.allow_k2:
+            # Classic single-threshold K=1 <-> K=4 hysteresis path
+            if self.current_k < 4:
+                eff_tau_up = self.tau_up + (self.delta_lock if self.cooldown_remaining > 0 else 0.0)
+                if self.s_med >= eff_tau_up:
+                    self.esc_streak += 1
+                else:
+                    self.esc_streak = 0
 
-            if self.esc_streak >= self.esc_confirm:
-                self.current_k = 4
-                self.dwell_tokens = 0
-                self.esc_streak = 0
-                action = "escalate"
+                if self.esc_streak >= self.esc_confirm:
+                    self.current_k = 4
+                    self.dwell_tokens = 0
+                    self.esc_streak = 0
+                    action = "escalate"
+            else:
+                if (
+                    fsm_decision.deesc_armed
+                    and self.dwell_tokens >= self.d_min
+                    and self.s_slow <= self.tau_down
+                    and cos_h37_3_4 >= self.cos_converge_min
+                ):
+                    self.current_k = self.deesc_floor_k
+                    self.dwell_tokens = 0
+                    self.esc_streak = 0
+                    self.cooldown_remaining = self.cooldown_steps
+                    action = "deescalate"
         else:
-            # Currently at K=4 -> check conservative cool-down gate
-            if (
-                fsm_decision.deesc_armed
-                and self.dwell_tokens >= self.d_min
-                and self.s_slow <= self.tau_down
-                and cos_h37_3_4 >= self.cos_converge_min
-            ):
-                self.current_k = self.deesc_floor_k
-                self.dwell_tokens = 0
-                self.esc_streak = 0
-                self.cooldown_remaining = self.cooldown_steps
-                action = "deescalate"
+            # CompCRC-consistent 3-level (K=1 / K=2 / K=4) dominance-safe cascade
+            t1 = self.tau_up if self.tau_gt1 is None else self.tau_gt1
+            t2 = self.tau_up
+            lock_add = self.delta_lock if self.cooldown_remaining > 0 else 0.0
+            eff_t1 = min(0.99, t1 + lock_add)
+            eff_t2 = min(0.99, t2 + lock_add)
+            td_gt1 = self.tau_down if self.tau_down_gt1 is None else self.tau_down_gt1
+
+            want_k4 = (self.s_med_gt1 >= eff_t1) and (self.s_med_eq4 >= eff_t2)
+            want_k2 = self.allow_k2 and (self.s_med_gt1 >= eff_t1) and (not want_k4)
+
+            if self.current_k < 4:
+                if want_k4:
+                    self.esc_streak += 1
+                    self.esc_k2_streak = 0
+                elif want_k2 and self.current_k < 2:
+                    self.esc_k2_streak += 1
+                    self.esc_streak = 0
+                else:
+                    self.esc_streak = 0
+                    self.esc_k2_streak = 0
+
+                if self.esc_streak >= self.esc_confirm:
+                    self.current_k = 4
+                    self.dwell_tokens = 0
+                    self.esc_streak = 0
+                    self.esc_k2_streak = 0
+                    action = "escalate"
+                elif self.current_k == 1 and self.esc_k2_streak >= self.esc_confirm:
+                    self.current_k = 2
+                    self.dwell_tokens = 0
+                    self.esc_streak = 0
+                    self.esc_k2_streak = 0
+                    action = "escalate"
+                elif (
+                    self.current_k == 2
+                    and self.deesc_floor_k == 1
+                    and fsm_decision.deesc_armed
+                    and self.dwell_tokens >= self.d_min
+                    and self.s_slow_gt1 <= td_gt1
+                ):
+                    self.current_k = 1
+                    self.dwell_tokens = 0
+                    self.esc_streak = 0
+                    self.esc_k2_streak = 0
+                    self.cooldown_remaining = self.cooldown_steps
+                    action = "deescalate"
+            else:
+                # Currently at K=4 -> cool down when probe indicates K=4 is no longer needed
+                low_k4 = (self.s_slow_eq4 <= self.tau_down) or (self.s_slow_gt1 < t1 and self.s_slow_gt1 <= td_gt1)
+                if (
+                    fsm_decision.deesc_armed
+                    and self.dwell_tokens >= self.d_min
+                    and low_k4
+                    and cos_h37_3_4 >= self.cos_converge_min
+                ):
+                    if self.allow_k2 and (self.s_slow_gt1 > td_gt1 or self.deesc_floor_k >= 2):
+                        self.current_k = 2
+                    else:
+                        self.current_k = self.deesc_floor_k
+                    self.dwell_tokens = 0
+                    self.esc_streak = 0
+                    self.esc_k2_streak = 0
+                    self.cooldown_remaining = self.cooldown_steps
+                    action = "deescalate"
 
         need_flush = (self.current_k == 1) and (unbackfilled_len >= self.w_flush_max)
         return HysteresisDecision(
@@ -2851,9 +3068,699 @@ class ThreeLaneCDBScheduler:
         )
 
 
+# =============================================================================
+# Section F: Batched SDL Engine (Zero-Copy Prefix-Descending Single-Sweep CDB)
+# =============================================================================
+
+@dataclass
+class BatchedSDLStream:
+    """Per-stream container managed by `BatchedSDLEngine`."""
+
+    req: SDLRequestState
+    order_idx: int
+    fsm: StructuralFSM | None = None
+    hyst: AsymmetricHysteresisController | None = None
+    ema_surprisal: float = 0.0
+    prev_core_gdp_ssm: dict[int, torch.Tensor] = field(default_factory=dict)
+
+
+class BatchedSDLEngine:
+    """Batched Super Dynamic Looping Engine (`B >= 1`) layered directly on `Dory2ForCausalLM`'s
+    Zero-Copy Prefix-Descending Single-Sweep Mixed-Depth Decode + `triton_gqa_decode`.
+
+    Each concurrent stream owns an independent:
+      - `active_k in {1, 2, 4}` and `deesc_mode` (`mode_c_k2`, `mode_b`, `dual_track_k1`, `mode_c_k2_native`)
+      - `H13RingBuffer` (unconditioned Prelude exits — NEVER recomputed on upward backfill)
+      - Shadow `K=4` / Coda anchor snapshots & dormant deep slots (`t >= active_k`)
+      - Optional per-stream `StructuralFSM` & `AsymmetricHysteresisController`
+
+    Steady-state decode runs ONE single-sweep forward pass per step across all active streams:
+      1. Prelude `L0..L13` ONCE across all `B` streams.
+      2. Core `t = 0 .. k_max - 1` on contiguous descending prefix `[:m_t]` (`m_t = #{b : active_k[b] > t}`).
+      3. Coda `L38..L51` ONCE across all `B` streams.
+      4. `norm_f` + `lm_head` ONCE across all `B` streams.
+
+    The prefix-compacted batched cache stays resident in place across steady-state decode steps
+    (zero unstack/restack) and only re-packs when a stream joins, escalates, or de-escalates.
+    EOS stream removal compacts in place via `model.slice_cache` (zero restack, immediately
+    trimming dead left-pad KV columns and reclaiming VRAM of finished deeper-loop slots).
+    """
+
+    def __init__(
+        self,
+        model: d2t.Dory2ForCausalLM,
+        *,
+        m_wy: int = SDL_M_WY,
+        ring_capacity: int = 256,
+        ring_dtype: torch.dtype | None = None,
+    ) -> None:
+        self.engine = SDLEngine(model, m_wy=m_wy, ring_capacity=ring_capacity, ring_dtype=ring_dtype)
+        self.model = model
+        self.device = self.engine.device
+        self.model_dtype = self.engine.model_dtype
+
+        self._streams: dict[str, BatchedSDLStream] = {}
+        self._next_order_idx: int = 0
+        self._ordered_req_ids: list[str] = []
+        self._batched_cache: dict[str, Any] | None = None
+        self._cache_dirty: bool = True
+
+        # Telemetry counters
+        self.total_single_sweep_steps: int = 0
+        self.total_core_stream_passes: int = 0
+        self.total_uniform_k4_passes: int = 0
+        self.cache_rebuild_count: int = 0
+
+        # Precompute static max forget-gate flush for Rank32DualTapTriggerProbe scalar #6
+        flush_vals: list[float] = []
+        for li in self.engine.core_gdp_indices:
+            ly_gdp = self.model.layers[li].mixer
+            a_log_exp = -torch.exp(ly_gdp.A_log.float().clamp(max=20.0))
+            sp = F.softplus(ly_gdp.dt_bias.float())
+            g_nom = torch.exp((a_log_exp * sp).clamp(min=-1e4))
+            flush_vals.append(float((1.0 - g_nom).max().item()))
+        self._max_forget_flush_const: float = max(flush_vals) if flush_vals else 0.0
+
+    @property
+    def num_active(self) -> int:
+        return len(self._streams)
+
+    @property
+    def active_request_ids(self) -> list[str]:
+        if not self._cache_dirty and self._ordered_req_ids:
+            return list(self._ordered_req_ids)
+        return sorted(
+            self._streams.keys(),
+            key=lambda rid: (-self._streams[rid].req.active_k, self._streams[rid].order_idx),
+        )
+
+    @property
+    def active_depths(self) -> dict[str, int]:
+        return {rid: s.req.active_k for rid, s in self._streams.items()}
+
+    def get_stream(self, request_id: str) -> BatchedSDLStream:
+        return self._streams[request_id]
+
+    def get_request(self, request_id: str, *, sync_cache: bool = False) -> SDLRequestState:
+        if sync_cache and self._batched_cache is not None and not self._cache_dirty:
+            row = self._ordered_req_ids.index(request_id)
+            self._sync_stream_from_batched_cache(row, self._streams[request_id].req)
+        return self._streams[request_id].req
+
+    def _active_keys_for(self, active_k: int) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+        """Return `(gdp_keys, attn_keys)` that participate in active decode for depth `active_k`."""
+        gdp_keys: list[tuple[int, int]] = [(i, 0) for i in self.engine.prelude_gdp_indices]
+        attn_keys: list[tuple[int, int]] = [(i, 0) for i in self.engine.prelude_attn_indices]
+        for t in range(int(active_k)):
+            for i in self.engine.core_gdp_indices:
+                gdp_keys.append((i, t))
+            for i in self.engine.core_attn_indices:
+                attn_keys.append((i, t))
+        gdp_keys.extend((i, 0) for i in self.engine.coda_gdp_indices)
+        attn_keys.extend((i, 0) for i in self.engine.coda_attn_indices)
+        return gdp_keys, attn_keys
+
+    def _export_active_cache_view(self, req: SDLRequestState) -> dict[str, Any]:
+        """Export a `B=1` cache view containing ONLY keys active at `req.active_k`.
+
+        Dormant deep-anchor slots (`t >= req.active_k`) remain safely untouched on `req.active_cache`
+        so future exact upward backfill (`1->4`, `2->4`) stays algebraically lossless.
+        """
+        gdp_keys, attn_keys = self._active_keys_for(req.active_k)
+        gdp_view: dict[tuple[int, int], dict[str, torch.Tensor]] = {}
+        attn_view: dict[tuple[int, int], dict[str, torch.Tensor]] = {}
+        for k in gdp_keys:
+            if k in req.active_cache["gdp"]:
+                gdp_view[k] = req.active_cache["gdp"][k]
+        for k in attn_keys:
+            if k in req.active_cache["attn"]:
+                attn_view[k] = req.active_cache["attn"][k]
+        return {"gdp": gdp_view, "attn": attn_view, "kv_valid_mask": None}
+
+    def _sync_stream_from_batched_cache(self, row: int, req: SDLRequestState) -> None:
+        """Extract row `row` from `self._batched_cache` back into `req.active_cache` (active keys only).
+
+        Strips left-padding (`kv_pad_lens[row]`) from Attention KV caches and leaves any dormant
+        `t >= req.active_k` anchor slots in `req.active_cache` completely untouched.
+        """
+        bc = self._batched_cache
+        if bc is None:
+            return
+        gdp_keys, attn_keys = self._active_keys_for(req.active_k)
+        pad_lens: list[int] = bc.get("kv_pad_lens") or []
+        pad = int(pad_lens[row]) if row < len(pad_lens) else 0
+
+        for k in gdp_keys:
+            slot = bc["gdp"].get(k)
+            if slot is None or row >= int(slot["ssm"].shape[0]):
+                continue
+            req.active_cache["gdp"][k] = {
+                "conv": slot["conv"][row : row + 1].contiguous(),
+                "ssm": slot["ssm"][row : row + 1].contiguous(),
+            }
+        for k in attn_keys:
+            slot = bc["attn"].get(k)
+            if slot is None or row >= int(slot["k"].shape[0]):
+                continue
+            req.active_cache["attn"][k] = {
+                "k": slot["k"][row : row + 1, :, pad:, :].contiguous(),
+                "v": slot["v"][row : row + 1, :, pad:, :].contiguous(),
+            }
+
+    def _sync_all_and_release_batched_cache(self) -> None:
+        if self._batched_cache is not None:
+            for row, rid in enumerate(self._ordered_req_ids):
+                st = self._streams.get(rid)
+                if st is not None:
+                    self._sync_stream_from_batched_cache(row, st.req)
+            self._batched_cache = None
+        self._cache_dirty = True
+
+    def _ensure_batched_cache(self) -> bool:
+        """Ensure `self._batched_cache` is packed in descending `active_k` order.
+
+        Returns `True` if a rebuild occurred, `False` when reused resident in place.
+        """
+        if not self._cache_dirty and self._batched_cache is not None:
+            return False
+        if self._batched_cache is not None:
+            self._sync_all_and_release_batched_cache()
+        if not self._streams:
+            self._ordered_req_ids = []
+            self._batched_cache = None
+            self._cache_dirty = False
+            return False
+
+        self._ordered_req_ids = sorted(
+            self._streams.keys(),
+            key=lambda rid: (-self._streams[rid].req.active_k, self._streams[rid].order_idx),
+        )
+        ks_sorted = [self._streams[rid].req.active_k for rid in self._ordered_req_ids]
+        views = [self._export_active_cache_view(self._streams[rid].req) for rid in self._ordered_req_ids]
+        self._batched_cache = self.model.stack_caches(views, n_loops_per_seq=ks_sorted)
+        self._cache_dirty = False
+        self.cache_rebuild_count += 1
+        return True
+
+    def _capture_prev_ssm(self, req: SDLRequestState) -> dict[int, torch.Tensor]:
+        out: dict[int, torch.Tensor] = {}
+        for li in self.engine.core_gdp_indices:
+            slot = req.active_cache["gdp"].get((li, 0))
+            if slot is not None and "ssm" in slot:
+                out[li] = slot["ssm"][0].detach().float().clone()
+        return out
+
+    @torch.no_grad()
+    def prefill_stream(
+        self,
+        request_id: str,
+        prompt_ids: torch.Tensor | Sequence[int],
+        *,
+        initial_k: int = 1,
+        deesc_mode: str = "mode_c_k2",
+        mode_b_anchor_slot: int = 3,
+        fsm: StructuralFSM | None = None,
+        hyst: AsymmetricHysteresisController | None = None,
+    ) -> tuple[SDLRequestState, torch.Tensor]:
+        """Prefill one stream via `SDLEngine.prefill` and register it into the active batch."""
+        if request_id in self._streams:
+            raise ValueError(f"Duplicate request_id {request_id!r} in BatchedSDLEngine")
+        if self._batched_cache is not None:
+            self._sync_all_and_release_batched_cache()
+
+        req, first_logits = self.engine.prefill(
+            request_id=request_id,
+            prompt_ids=prompt_ids,
+            initial_k=initial_k,
+            deesc_mode=deesc_mode,
+            anchor_slot=mode_b_anchor_slot,
+        )
+        probs0 = F.softmax(first_logits.float(), dim=-1)
+        top_p = float(probs0.max(dim=-1).values.item())
+        ema0 = -math.log(max(top_p, 1e-12))
+
+        st = BatchedSDLStream(
+            req=req,
+            order_idx=self._next_order_idx,
+            fsm=fsm,
+            hyst=hyst,
+            ema_surprisal=ema0,
+            prev_core_gdp_ssm=self._capture_prev_ssm(req),
+        )
+        self._next_order_idx += 1
+        self._streams[request_id] = st
+        self._cache_dirty = True
+        return req, first_logits
+
+    def add_request(
+        self,
+        req: SDLRequestState,
+        *,
+        fsm: StructuralFSM | None = None,
+        hyst: AsymmetricHysteresisController | None = None,
+        ema_surprisal: float = 0.0,
+    ) -> BatchedSDLStream:
+        """Register an already-prefilled `SDLRequestState` into the active batch."""
+        if req.request_id in self._streams:
+            raise ValueError(f"Duplicate request_id {req.request_id!r} in BatchedSDLEngine")
+        if self._batched_cache is not None:
+            self._sync_all_and_release_batched_cache()
+        st = BatchedSDLStream(
+            req=req,
+            order_idx=self._next_order_idx,
+            fsm=fsm,
+            hyst=hyst,
+            ema_surprisal=float(ema_surprisal),
+            prev_core_gdp_ssm=self._capture_prev_ssm(req),
+        )
+        self._next_order_idx += 1
+        self._streams[req.request_id] = st
+        self._cache_dirty = True
+        return st
+
+    def remove_stream(self, request_id: str) -> SDLRequestState:
+        """Remove a finished/EOS stream in place via `model.slice_cache` (zero restack!).
+
+        Immediately trims dead leading left-pad KV columns and reclaims deeper-loop VRAM
+        when the last stream at `K=4` or `K=2` exits.
+        """
+        st = self._streams[request_id]
+        if self._batched_cache is not None and not self._cache_dirty and request_id in self._ordered_req_ids:
+            row = self._ordered_req_ids.index(request_id)
+            self._sync_stream_from_batched_cache(row, st.req)
+            keep_indices = [i for i in range(len(self._ordered_req_ids)) if i != row]
+            self._ordered_req_ids.pop(row)
+            del self._streams[request_id]
+            if keep_indices:
+                self._batched_cache = self.model.slice_cache(self._batched_cache, keep_indices)
+            else:
+                self._batched_cache = None
+                self._cache_dirty = True
+            return st.req
+
+        if self._batched_cache is not None:
+            self._sync_all_and_release_batched_cache()
+        del self._streams[request_id]
+        if request_id in self._ordered_req_ids:
+            self._ordered_req_ids.remove(request_id)
+        self._cache_dirty = True
+        return st.req
+
+    @torch.no_grad()
+    def escalate_stream(
+        self,
+        request_id: str,
+        *,
+        target_k: int = 4,
+        run_lm_head: bool = False,
+    ) -> dict[str, Any]:
+        """Escalate one stream upward (`1->4`, `2->4`, `1->2`) via exact `M_wy=16` chunked
+        Anchor-Read-Only backfill from its `H13RingBuffer` without touching any other stream.
+        """
+        if self._batched_cache is not None:
+            self._sync_all_and_release_batched_cache()
+        st = self._streams[request_id]
+        res = self.engine.backfill_upward(st.req, target_k=target_k, run_lm_head=run_lm_head)
+        st.prev_core_gdp_ssm = self._capture_prev_ssm(st.req)
+        self._cache_dirty = True
+        return res
+
+    @torch.no_grad()
+    def deescalate_stream(
+        self,
+        request_id: str,
+        *,
+        after_think_close: bool = True,
+        force_immediate: bool = False,
+        target_k: int | None = None,
+    ) -> dict[str, Any]:
+        """De-escalate one stream downward (`Mode C Deep-Anchor K=2`, `Mode B a=4 + 3-tok grace`,
+        `dual_track_k1`, or `mode_c_k2_native`) without disturbing any other stream.
+        """
+        if self._batched_cache is not None:
+            self._sync_all_and_release_batched_cache()
+        st = self._streams[request_id]
+        res = self.engine.deescalate(
+            st.req,
+            after_think_close=after_think_close,
+            force_immediate=force_immediate,
+            target_k=target_k,
+        )
+        if res.get("deescalated"):
+            st.prev_core_gdp_ssm = self._capture_prev_ssm(st.req)
+            self._cache_dirty = True
+        return res
+
+    @torch.no_grad()
+    def step_batch(
+        self,
+        token_ids: Mapping[str, int],
+        *,
+        enable_mode_b_fallback: bool = True,
+        enable_maintenance_flush: bool = True,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, dict[str, Any]], dict[str, Any]]:
+        """Run ONE Zero-Copy Prefix-Descending Single-Sweep Mixed-Depth decode step across all active streams.
+
+        Returns `(logits_by_req_id, diag_by_req_id, batch_diag)`.
+        """
+        if not self._streams:
+            return {}, {}, {
+                "batch_size": 0,
+                "ks_sorted": [],
+                "m_t_schedule": [],
+                "core_stream_passes": 0,
+                "uniform_k4_passes": 0,
+                "effective_mean_k": 0.0,
+                "rebuilt_cache": False,
+            }
+
+        rebuilt = self._ensure_batched_cache()
+        assert self._batched_cache is not None
+        bc = self._batched_cache
+        ordered = self._ordered_req_ids
+        b_sz = len(ordered)
+        ks_sorted = [self._streams[rid].req.active_k for rid in ordered]
+
+        missing = [rid for rid in ordered if rid not in token_ids]
+        if missing:
+            raise KeyError(f"step_batch missing token_ids for active stream(s): {missing}")
+
+        inp = torch.tensor(
+            [[int(token_ids[rid])] for rid in ordered], dtype=torch.long, device=self.device
+        )
+
+        kv_valid_mask: torch.Tensor | None = bc.get("kv_valid_mask")
+        if kv_valid_mask is not None:
+            kv_valid_mask = torch.cat(
+                [kv_valid_mask, torch.ones((b_sz, 1), dtype=torch.bool, device=kv_valid_mask.device)],
+                dim=1,
+            )
+            bc["kv_valid_mask"] = kv_valid_mask
+
+        m_t_schedule: list[int] = []
+        with ieee_fp32_guard():
+            # 1. Prelude ONCE across all B active streams
+            x = self.model.embed_tokens(inp)
+            h_in = self.model._run_input_block(x, cache=bc, kv_valid_mask=kv_valid_mask)
+
+            # 2. Core t = 0 .. k_max - 1 on contiguous descending prefix [:m_t]
+            state = h_in
+            k_max = ks_sorted[0]
+            h37_p1: torch.Tensor | None = None
+            h37_p3: torch.Tensor | None = None
+            h37_p4: torch.Tensor | None = None
+
+            for t in range(k_max):
+                m_t = 0
+                while m_t < b_sz and ks_sorted[m_t] > t:
+                    m_t += 1
+                if m_t == 0:
+                    break
+                m_t_schedule.append(m_t)
+                ks_t = ks_sorted[:m_t]
+                mask_t = kv_valid_mask[:m_t] if kv_valid_mask is not None else None
+                k_arg: int | list[int] = ks_t[0] if len(set(ks_t)) == 1 else ks_t
+                next_prefix = self.model._run_recurrent_loop(
+                    state[:m_t],
+                    h_in[:m_t],
+                    k_arg,
+                    t,
+                    kv_mode="per_loop",
+                    cache=bc,
+                    kv_valid_mask=mask_t,
+                )
+                if t == 0:
+                    h37_p1 = next_prefix[:, -1:, :].detach()
+                elif t == 2:
+                    h37_p3 = next_prefix[:, -1:, :].detach()
+                elif t == 3:
+                    h37_p4 = next_prefix[:, -1:, :].detach()
+
+                if m_t == b_sz:
+                    state = next_prefix
+                else:
+                    state = torch.cat([next_prefix, state[m_t:]], dim=0)
+
+            # 3. Coda ONCE across all B active streams
+            k_out_arg: int | list[int] = ks_sorted[0] if len(set(ks_sorted)) == 1 else ks_sorted
+            xo = self.model._run_output_block(
+                state,
+                k_out_arg,
+                cache=bc,
+                kv_valid_mask=kv_valid_mask,
+            )
+            hidden = self.model.norm_f(xo)
+
+            # 4. LM Head ONCE across all B active streams
+            logits_b = d2t._decode_linear(self.model.lm_head, hidden)[:, -1, :]  # [B, V]
+            probs_b = F.softmax(logits_b.float(), dim=-1)
+            log_probs_b = torch.log(probs_b.clamp(min=1e-12))
+            entropies_b = -(probs_b * log_probs_b).sum(dim=-1)
+            top2_b = torch.topk(probs_b, k=min(2, probs_b.shape[-1]), dim=-1).values
+            margins_b = (top2_b[:, 0] - top2_b[:, 1]) if top2_b.shape[-1] >= 2 else top2_b[:, 0]
+
+        core_passes = sum(m_t_schedule)
+        self.total_single_sweep_steps += 1
+        self.total_core_stream_passes += core_passes
+        self.total_uniform_k4_passes += 4 * b_sz
+
+        logits_by_id: dict[str, torch.Tensor] = {}
+        diag_by_id: dict[str, dict[str, Any]] = {}
+        pending_mode_b_fb: list[str] = []
+        pending_grace_deesc: list[str] = []
+        pending_maint_flush: list[str] = []
+
+        for row, rid in enumerate(ordered):
+            st = self._streams[rid]
+            req = st.req
+            h13_row = h_in[row : row + 1, -1:, :].detach()
+            req.last_h13 = h13_row
+            if req.active_k < 4:
+                req.h13_ring.push(h13_row)
+            if req.deesc_mode == "dual_track_k1" and req.active_k > 1:
+                req.k1_sync_ring.push(h13_row)
+            req.seq_len += 1
+
+            req.last_h37_pass1 = h37_p1[row : row + 1] if h37_p1 is not None else None
+            if h37_p3 is not None and row < int(h37_p3.shape[0]):
+                req.last_h37_pass3 = h37_p3[row : row + 1]
+            else:
+                req.last_h37_pass3 = None
+            if h37_p4 is not None and row < int(h37_p4.shape[0]):
+                req.last_h37_pass4 = h37_p4[row : row + 1]
+            else:
+                req.last_h37_pass4 = None
+
+            if req.last_h37_pass3 is not None and req.last_h37_pass4 is not None:
+                c34 = F.cosine_similarity(
+                    req.last_h37_pass3.float().reshape(-1),
+                    req.last_h37_pass4.float().reshape(-1),
+                    dim=0,
+                ).item()
+                req.last_cos_3_4 = float(c34)
+
+            # Online GDP innovation norm for probe scalar #5
+            innov_sum = 0.0
+            for li in self.engine.core_gdp_indices:
+                cur_s = bc["gdp"][(li, 0)]["ssm"][row].detach().float()
+                prev_s = st.prev_core_gdp_ssm.get(li)
+                if prev_s is not None:
+                    innov_sum += float((cur_s - prev_s).norm().item())
+                else:
+                    innov_sum += float(cur_s.norm().item())
+                st.prev_core_gdp_ssm[li] = cur_s.clone()
+            req.last_gdp_innov_norm = innov_sum / max(1, len(self.engine.core_gdp_indices))
+
+            ent = float(entropies_b[row].item())
+            mrg = float(margins_b[row].item())
+            logits_by_id[rid] = logits_b[row : row + 1]
+            diag_by_id[rid] = {
+                "active_k": req.active_k,
+                "entropy": ent,
+                "margin": mrg,
+                "cos_3_4": req.last_cos_3_4,
+                "mode_b_fallback_triggered": False,
+                "maintenance_flushed": 0,
+                "grace_completed_deesc": False,
+            }
+
+            if (
+                enable_mode_b_fallback
+                and req.mode_b_active
+                and (ent > req.mode_b_fallback_entropy or mrg < req.mode_b_fallback_margin)
+            ):
+                pending_mode_b_fb.append(rid)
+
+            if req.pending_deesc_request and req.grace_tokens_remaining > 0:
+                req.grace_tokens_remaining -= 1
+                if req.grace_tokens_remaining == 0:
+                    pending_grace_deesc.append(rid)
+
+            if (
+                enable_maintenance_flush
+                and req.active_k == 1
+                and len(req.h13_ring) >= req.w_flush_max
+            ):
+                pending_maint_flush.append(rid)
+
+        # Apply any rare per-stream state transitions cleanly after the batched sweep
+        if pending_mode_b_fb or pending_grace_deesc or pending_maint_flush:
+            self._sync_all_and_release_batched_cache()
+            for rid in pending_mode_b_fb:
+                req = self._streams[rid].req
+                bf_res = self.engine.backfill_upward(req, target_k=4, run_lm_head=True)
+                assert bf_res["logits"] is not None
+                logits_by_id[rid] = bf_res["logits"][:, -1, :]
+                req.mode_b_fallback_count += 1
+                self._streams[rid].prev_core_gdp_ssm = self._capture_prev_ssm(req)
+                diag_by_id[rid]["mode_b_fallback_triggered"] = True
+                diag_by_id[rid]["active_k"] = req.active_k
+            for rid in pending_grace_deesc:
+                req = self._streams[rid].req
+                if req.active_k > 1:
+                    self.engine.deescalate(req, after_think_close=False, force_immediate=True)
+                    self._streams[rid].prev_core_gdp_ssm = self._capture_prev_ssm(req)
+                    diag_by_id[rid]["grace_completed_deesc"] = True
+                    diag_by_id[rid]["active_k"] = req.active_k
+            for rid in pending_maint_flush:
+                req = self._streams[rid].req
+                if req.active_k == 1 and len(req.h13_ring) >= req.w_flush_max:
+                    diag_by_id[rid]["maintenance_flushed"] = self.engine.maintenance_flush(req, target_k=4)
+
+        batch_diag = {
+            "batch_size": b_sz,
+            "ks_sorted": ks_sorted,
+            "m_t_schedule": m_t_schedule,
+            "core_stream_passes": core_passes,
+            "uniform_k4_passes": 4 * b_sz,
+            "effective_mean_k": core_passes / max(1, b_sz),
+            "rebuilt_cache": rebuilt,
+        }
+        return logits_by_id, diag_by_id, batch_diag
+
+    @torch.no_grad()
+    def step_triggers(
+        self,
+        emitted_tokens: Mapping[str, int],
+        logits_by_id: Mapping[str, torch.Tensor],
+        *,
+        probe: Rank32DualTapTriggerProbe | None = None,
+        ema_alpha: float = 0.20,
+        allow_escalate: bool = True,
+        allow_deescalate: bool = True,
+    ) -> dict[str, dict[str, Any]]:
+        """Run ONE batched FP32 `Rank32DualTapTriggerProbe` evaluation across all active streams,
+        step each stream's `StructuralFSM` + `AsymmetricHysteresisController`, and apply any
+        triggered per-stream escalations (`1->4`, `2->4`, `1->2`) or de-escalations (`4->2`, `4->1`, `2->1`).
+        """
+        rids = self.active_request_ids
+        if not rids:
+            return {}
+
+        fsm_decisions: dict[str, FSMDecision] = {}
+        for rid in rids:
+            st = self._streams[rid]
+            tok = int(emitted_tokens[rid])
+            if st.fsm is not None:
+                fsm_decisions[rid] = st.fsm.step(tok)
+            else:
+                fsm_decisions[rid] = FSMDecision(
+                    pin_k4=False,
+                    deesc_armed=True,
+                    in_think=False,
+                    in_tool_call=False,
+                    json_depth=0,
+                    post_tool_remaining=0,
+                    think_flush_remaining=0,
+                    flags_fp32=(0.0, 0.0, 0.0),
+                )
+
+        # Single batched FP32 probe call across all active streams
+        p_gt1_map: dict[str, float] = {rid: 0.0 for rid in rids}
+        p_eq4_map: dict[str, float] = {rid: 0.0 for rid in rids}
+        if probe is not None:
+            p_dev = next(probe.parameters()).device
+            logits_stack = torch.cat([logits_by_id[rid] for rid in rids], dim=0).to(p_dev)
+            h13_stack = torch.cat([self._streams[rid].req.last_h13 for rid in rids], dim=0).squeeze(1).to(p_dev)
+            h37_stack = torch.cat([self._streams[rid].req.last_h37_pass1 for rid in rids], dim=0).squeeze(1).to(p_dev)
+            ema_t = torch.tensor([self._streams[rid].ema_surprisal for rid in rids], dtype=torch.float32, device=p_dev)
+            innov_t = torch.tensor([self._streams[rid].req.last_gdp_innov_norm for rid in rids], dtype=torch.float32, device=p_dev)
+            flags_t = torch.tensor([fsm_decisions[rid].flags_fp32 for rid in rids], dtype=torch.float32, device=p_dev)
+
+            with ieee_fp32_guard():
+                sc_b = Rank32DualTapTriggerProbe.extract_online_scalars(
+                    logits_stack,
+                    h13_stack,
+                    h37_stack,
+                    ema_surprisal=ema_t,
+                    mean_gdp_innov_norm=innov_t,
+                    max_forget_flush=self._max_forget_flush_const,
+                    fsm_flags=flags_t,
+                )
+                pg1_b, pq4_b = probe(h13_stack, h37_stack, sc_b)
+            for idx, rid in enumerate(rids):
+                p_gt1_map[rid] = float(pg1_b[idx].item())
+                p_eq4_map[rid] = float(pq4_b[idx].item())
+
+        # Update per-stream EMA surprisal + step hysteresis + execute transitions
+        results: dict[str, dict[str, Any]] = {}
+        for rid in rids:
+            st = self._streams[rid]
+            req = st.req
+            tok = int(emitted_tokens[rid])
+            probs = F.softmax(logits_by_id[rid].float(), dim=-1)
+            nll = -math.log(max(float(probs[0, tok].item()), 1e-12))
+            st.ema_surprisal = ema_alpha * nll + (1.0 - ema_alpha) * st.ema_surprisal
+
+            old_k = req.active_k
+            fdec = fsm_decisions[rid]
+            hdec: HysteresisDecision | None = None
+            trans_res: dict[str, Any] | None = None
+
+            if st.hyst is not None:
+                hdec = st.hyst.step(
+                    p_gt1=p_gt1_map[rid],
+                    p_eq4=p_eq4_map[rid],
+                    fsm_decision=fdec,
+                    cos_h37_3_4=req.last_cos_3_4,
+                    unbackfilled_len=len(req.h13_ring),
+                )
+                tgt_k = int(hdec.target_k)
+                if tgt_k > old_k and allow_escalate:
+                    trans_res = self.escalate_stream(rid, target_k=tgt_k)
+                elif tgt_k < old_k and allow_deescalate:
+                    # When FSM already completed its flush window (think_flush_remaining == 0),
+                    # de-escalate cleanly without double-waiting the grace window.
+                    trans_res = self.deescalate_stream(
+                        rid,
+                        after_think_close=False,
+                        force_immediate=True,
+                        target_k=tgt_k,
+                    )
+                if hdec.need_maintenance_flush and req.active_k == 1 and len(req.h13_ring) >= req.w_flush_max:
+                    if self._batched_cache is not None:
+                        self._sync_all_and_release_batched_cache()
+                    self.engine.maintenance_flush(req, target_k=4)
+
+            results[rid] = {
+                "p_gt1": p_gt1_map[rid],
+                "p_eq4": p_eq4_map[rid],
+                "fsm_pin_k4": fdec.pin_k4,
+                "fsm_deesc_armed": fdec.deesc_armed,
+                "hyst_action": hdec.action if hdec is not None else "none",
+                "old_k": old_k,
+                "new_k": req.active_k,
+                "transition": trans_res,
+            }
+
+        return results
+
+
 __all__ = [
     "AnchorReadOnlyWYCommit",
     "AsymmetricHysteresisController",
+    "BatchedSDLEngine",
+    "BatchedSDLStream",
     "DORY2_52L_LAYER_TYPES",
     "FSMDecision",
     "FourGateSBOKVerifier",

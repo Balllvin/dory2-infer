@@ -1265,3 +1265,134 @@ def test_l4_three_lane_cdb_scheduler_storm_cap_and_mixed_parity(
         assert storm_sum.weight_amplification_ratio == 1.0
         for idx in range(8):
             assert len(storm_sum.emitted_by_req[f"storm_{idx}"]) == 2
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_l4_regression_sdl_hybrid_v1_post_think_code_fence_stays_k2(device: str) -> None:
+    """Regression test for T4 Bug 1: in `sdl_hybrid_v1`, emitting a Python code fence + dict `{}`
+    after `</think>` MUST stay at `K=2` (`deesc == 1`, `esc_after_think == 0`, `mean_k_answer == 2.0`),
+    never re-escalating on `think_flush_remaining` or code fences / braces.
+    """
+    from run_sdl_live_bench import SDLSpecialTokenIDs, generate_self_built_sdl
+
+    model = _build_mini_52l_model(device=device, dtype=torch.float32, seed=4601, use_triton_gdp=False)
+    engine = SDLEngine(model, m_wy=16, ring_capacity=128, use_triton_wy=False)
+
+    THINK_OPEN, THINK_CLOSE = 90, 91
+    FENCE, PY, NL, DEF, FOO, LBRACE, RBRACE, RET, ONE, EOS = 70, 71, 87, 72, 73, 84, 85, 74, 75, 2
+    special_ids = SDLSpecialTokenIDs(
+        eos_id=EOS,
+        eos_ids=(EOS,),
+        think_open_ids=(THINK_OPEN,),
+        think_close_ids=(THINK_CLOSE,),
+        json_open_ids=(LBRACE,),
+        json_close_ids=(RBRACE,),
+        closed_delim_ids=(NL, RBRACE, 86),
+    )
+
+    # Prompt ends inside <think>
+    prompt_ids = [10, 11, 12, THINK_OPEN, NL]
+    # Forced stream: 4 think tokens -> </think> -> ```python\ndef foo():\n d = {1}\n return 1\n```<eos>
+    forced = [
+        20, 21, 22, 23, THINK_CLOSE,
+        NL, FENCE, PY, NL, DEF, FOO, NL, LBRACE, ONE, RBRACE, NL, RET, ONE, NL, FENCE, EOS,
+    ]
+    res = generate_self_built_sdl(
+        engine,
+        prompt_ids,
+        mode="sdl_hybrid_v1",
+        special_ids=special_ids,
+        hybrid_post_think="mode_c_k2",
+        forced_token_stream=forced,
+    )
+    assert res.nan_count == 0
+    assert res.deescalations == 1, f"Expected exactly 1 post-</think> deesc, got {res.deescalations}"
+    assert res.esc_after_think == 0, f"Post-</think> code fence triggered re-escalation: {res.esc_after_think}"
+    assert res.backfill_count == 0
+    assert res.think_tokens == 5  # 4 think tokens + </think>
+    assert res.mean_k_think == 4.0
+    assert res.answer_tokens == len(forced) - 5
+    assert res.mean_k_answer == 2.0, f"Expected mean_k_answer == 2.0, got {res.mean_k_answer}"
+    assert res.mean_effective_k < 3.0
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_l4_regression_sdl_full_bidir_prompt_fence_no_pin_and_bidir_probe(device: str) -> None:
+    """Regression test for T4 Bug 2:
+    1. A prompt containing ```python and `{` MUST NOT permanently pin generated tokens to `K=4`.
+    2. Inside `<think>`, low-risk probe outputs genuinely de-escalate (`deesc > 0`, `mean_k < 3.0`).
+    3. A high-risk probe spike escalates cleanly back to `K=4` via exact backfill (`prelude_recompute_count == 0`).
+    """
+    from run_sdl_live_bench import SDLSpecialTokenIDs, generate_self_built_sdl
+
+    class _ScriptedTriggerProbe(Rank32DualTapTriggerProbe):
+        """Deterministic scripted probe: low risk on early/late steps, high risk on hard span."""
+
+        def __init__(self, hidden_size: int) -> None:
+            super().__init__(hidden_size=hidden_size)
+            self.step_counter = 0
+
+        @torch.no_grad()
+        def forward(
+            self, h_13: torch.Tensor, h_37_pass1: torch.Tensor, scalars: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            idx = self.step_counter
+            self.step_counter += 1
+            # Steps 0..17: low risk -> cool down K=4 -> K=2 -> K=1 inside <think>!
+            # Steps 18..25: high risk -> escalate K=1 -> K=4 with exact backfill!
+            # Steps 26..end: low risk -> cool down again and stay low post-</think>!
+            if 18 <= idx <= 25:
+                v1, v4 = 0.95, 0.95
+            else:
+                v1, v4 = 0.05, 0.02
+            dev = scalars.device
+            return (
+                torch.full((scalars.shape[0],), v1, dtype=torch.float32, device=dev),
+                torch.full((scalars.shape[0],), v4, dtype=torch.float32, device=dev),
+            )
+
+    model = _build_mini_52l_model(device=device, dtype=torch.float32, seed=4602, use_triton_gdp=False)
+    engine = SDLEngine(model, m_wy=16, ring_capacity=128, use_triton_wy=False)
+    probe = _ScriptedTriggerProbe(hidden_size=32).to(device)
+
+    THINK_OPEN, THINK_CLOSE = 90, 91
+    FENCE, PY, NL, LBRACE, RBRACE, DOT, EOS = 70, 71, 87, 84, 85, 86, 2
+    special_ids = SDLSpecialTokenIDs(
+        eos_id=EOS,
+        eos_ids=(EOS,),
+        think_open_ids=(THINK_OPEN,),
+        think_close_ids=(THINK_CLOSE,),
+        json_open_ids=(LBRACE,),
+        json_close_ids=(RBRACE,),
+        closed_delim_ids=(NL, DOT, RBRACE),
+    )
+
+    # Adversarial prompt with code fence + UNCLOSED `{` before `<think>`!
+    prompt_ids = [10, FENCE, PY, NL, LBRACE, 15, 16, NL, FENCE, THINK_OPEN, NL]
+    # 34 think tokens (including a dict `{1}` and `.` / `\n`) + </think> + 12 Python answer tokens + EOS
+    forced = (
+        [20, 21, 22, DOT, 23, 24, 25, NL, 26, 27, 28, DOT, 29, 30, 31, NL, 32, 33]  # 0..17 low risk
+        + [40, 41, 42, 43, 44, 45, 46, 47]                                          # 18..25 high risk
+        + [20, 21, DOT, 22, 23, NL, 24, 25, THINK_CLOSE]                            # 26..34 cool + </think>
+        + [NL, FENCE, PY, NL, LBRACE, 50, RBRACE, NL, 51, 52, FENCE, EOS]           # post-</think> code
+    )
+    res = generate_self_built_sdl(
+        engine,
+        prompt_ids,
+        mode="sdl_full_bidir",
+        special_ids=special_ids,
+        hybrid_post_think="mode_c_k2",
+        probe=probe,
+        probe_tau_1=0.325,
+        probe_tau_2=0.50,
+        bidir_verifier="none",
+        forced_token_stream=forced,
+    )
+    assert res.nan_count == 0
+    assert res.prelude_recompute_count == 0
+    assert res.deescalations >= 1, f"Expected mid-<think> + post-</think> de-escalations, got {res.deescalations}"
+    assert res.escalations >= 1, f"Expected probe-driven upward escalation on hard span, got {res.escalations}"
+    assert res.backfill_count >= 1, f"Expected exact WY backfill on upward escalation, got {res.backfill_count}"
+    assert res.mean_effective_k < 3.0, f"Expected mean_effective_k < 3.0, got {res.mean_effective_k} (hist={res.k_histogram})"
+    assert res.mean_k_answer <= 2.0, f"Expected post-</think> answer mean_k <= 2.0, got {res.mean_k_answer}"
+

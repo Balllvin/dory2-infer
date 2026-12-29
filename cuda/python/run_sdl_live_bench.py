@@ -67,6 +67,7 @@ try:
         load_sdl_tokenizer,
         resolve_dory2_model_dir,
         resolve_sdl_safe_eos_ids,
+        resolve_torch_dtype,
     )
 except ImportError:
     from . import dory2_torch as d2t
@@ -87,6 +88,7 @@ except ImportError:
         load_sdl_tokenizer,
         resolve_dory2_model_dir,
         resolve_sdl_safe_eos_ids,
+        resolve_torch_dtype,
     )
 
 
@@ -183,9 +185,10 @@ def resolve_physics_context_limit(
     max_pos = int(model.cfg_dict.get("max_position_embeddings", 262144))
     if device.type != "cuda":
         return max_pos
-    kv_q = str(kv_quant or "bf16").strip().lower()
+    model_dt = next(model.parameters()).dtype
+    kv_q = str(kv_quant or ("fp16" if model_dt == torch.float16 else "bf16")).strip().lower()
     if kv_q == "none":
-        kv_q = "bf16"
+        kv_q = "fp16" if model_dt == torch.float16 else "bf16"
     try:
         free_bytes, _ = torch.cuda.mem_get_info(device)
         return compute_physical_context_limit(
@@ -225,6 +228,11 @@ class SDLGenerationResult:
     sbok_relaxed_accepts: int
     prelude_recompute_count: int
     nan_count: int
+    think_tokens: int = 0
+    answer_tokens: int = 0
+    mean_k_think: float = 0.0
+    mean_k_answer: float = 0.0
+    esc_after_think: int = 0
 
 
 @torch.no_grad()
@@ -242,6 +250,7 @@ def generate_self_built_sdl(
     bidir_verifier: str = "judi",  # "judi" | "sbok" | "none"
     physics_context_limit: int | None = None,
     debug_step_limit: int | None = None,
+    forced_token_stream: Sequence[int] | None = None,
 ) -> SDLGenerationResult:
     """Run one complete self-built generation trajectory under `mode` with zero artificial caps."""
     if mode not in VALID_BENCH_MODES:
@@ -256,6 +265,8 @@ def generate_self_built_sdl(
     )
     phys_room = max(1, ctx_limit - len(prompt_ids) - 16)
     step_cap = phys_room if debug_step_limit is None else min(phys_room, int(debug_step_limit))
+    if forced_token_stream is not None:
+        step_cap = min(step_cap, len(forced_token_stream))
 
     # Configure per-mode initial K, de-escalation policy, FSM, hysteresis & verifier
     if mode == "fixed_k4":
@@ -268,8 +279,8 @@ def generate_self_built_sdl(
         # Start at K=4 during <think>; switch after </think> to Mode C Deep-Anchor K=2 or Mode B a=4
         init_k, deesc_mode = 4, hybrid_post_think
     else:
-        # sdl_full_bidir: bidirectional K=1 <-> K=2 <-> K=4 starting in K=1 (escalates immediately on <think>)
-        init_k, deesc_mode = 1, hybrid_post_think
+        # sdl_full_bidir: bidirectional K=1 <-> K=2 <-> K=4 driven by dual-tap probe + scoped FSM
+        init_k, deesc_mode = 4, hybrid_post_think
 
     req: SDLRequestState = engine.create_request(
         f"bench_{mode}",
@@ -277,22 +288,64 @@ def generate_self_built_sdl(
         deesc_mode=deesc_mode,
         anchor_slot=3,  # Mode B winning a=4 anchor
     )
-    fsm = StructuralFSM(
-        think_open_ids=special_ids.think_open_ids,
-        think_close_ids=special_ids.think_close_ids,
-        tool_open_ids=special_ids.tool_open_ids,
-        tool_close_ids=special_ids.tool_close_ids,
-        json_open_ids=special_ids.json_open_ids,
-        json_close_ids=special_ids.json_close_ids,
-        closed_delim_ids=special_ids.closed_delim_ids,
-    )
+    if mode == "sdl_hybrid_v1":
+        fsm = StructuralFSM(
+            think_open_ids=special_ids.think_open_ids,
+            think_close_ids=special_ids.think_close_ids,
+            tool_open_ids=special_ids.tool_open_ids,
+            tool_close_ids=special_ids.tool_close_ids,
+            json_open_ids=special_ids.json_open_ids,
+            json_close_ids=special_ids.json_close_ids,
+            closed_delim_ids=special_ids.closed_delim_ids,
+            think_flush_tokens=0 if hybrid_post_think == "mode_c_k2" else 3,
+            pin_think_body=True,
+            pin_json_braces=False,
+            disable_pins_after_think=True,
+            allow_think_deesc=False,
+        )
+    elif mode == "sdl_full_bidir":
+        # Scoped FSM: NEVER lock all of <think> or Python code fences/braces to K=4;
+        # let the calibrated Rank-32 dual-tap probe drive genuine K=1/K=2/K=4 transitions!
+        fsm = StructuralFSM(
+            think_open_ids=special_ids.think_open_ids,
+            think_close_ids=special_ids.think_close_ids,
+            tool_open_ids=special_ids.tool_open_ids,
+            tool_close_ids=special_ids.tool_close_ids,
+            json_open_ids=special_ids.json_open_ids,
+            json_close_ids=special_ids.json_close_ids,
+            closed_delim_ids=special_ids.closed_delim_ids,
+            think_flush_tokens=0 if hybrid_post_think == "mode_c_k2" else 3,
+            pin_think_body=False,
+            pin_json_braces=False,
+            pin_json_only_in_tool_call=True,
+            disable_pins_after_think=False,
+            allow_think_deesc=True,
+        )
+    else:
+        fsm = StructuralFSM(
+            think_open_ids=special_ids.think_open_ids,
+            think_close_ids=special_ids.think_close_ids,
+            tool_open_ids=special_ids.tool_open_ids,
+            tool_close_ids=special_ids.tool_close_ids,
+            json_open_ids=special_ids.json_open_ids,
+            json_close_ids=special_ids.json_close_ids,
+            closed_delim_ids=special_ids.closed_delim_ids,
+        )
+
+    eff_tau_1 = float(probe_tau_1)
+    eff_tau_2 = float(probe_tau_2)
+    tau_down_eq4 = max(0.15, min(0.35, eff_tau_2 * 0.7 if eff_tau_2 >= 0.25 else 0.25))
+    tau_down_gt1 = max(0.15, min(0.45, eff_tau_1 * 0.7))
     hyst = AsymmetricHysteresisController(
         d_min=8,
-        tau_up=float(probe_tau_2),
+        tau_up=eff_tau_2,
+        tau_gt1=eff_tau_1,
+        allow_k2=True,
         esc_confirm=2,
-        tau_down=0.25,
-        cos_converge_min=0.96,
-        deesc_floor_k=2 if hybrid_post_think == "mode_c_k2" else 1,
+        tau_down=tau_down_eq4,
+        tau_down_gt1=tau_down_gt1,
+        cos_converge_min=0.0 if probe is not None else 0.96,
+        deesc_floor_k=1,
     )
     hyst.reset(initial_k=init_k)
 
@@ -304,25 +357,35 @@ def generate_self_built_sdl(
     t0 = time.perf_counter()
     nan_count = 0
     escalations = 0
+    esc_after_think = 0
     judi_rollbacks = 0
     sbok_relaxed = 0
     k_hist: dict[int, int] = {1: 0, 2: 0, 4: 0}
+    think_toks = 0
+    answer_toks = 0
+    think_k_sum = 0
+    answer_k_sum = 0
 
-    # Prefill prompt tokens step-by-step via SDLEngine (feeding FSM state accurately)
+    # Prefill prompt tokens cleanly WITHOUT feeding user-prompt code fences / `{}` into StructuralFSM!
     last_logits: torch.Tensor | None = None
     for tid in prompt_ids:
-        fsm_dec = fsm.step(int(tid))
-        if mode == "sdl_full_bidir" and fsm_dec.pin_k4 and req.active_k < 4:
-            engine.backfill_upward(req, target_k=4, run_lm_head=False)
-            escalations += 1
         last_logits, _ = engine.step_token(
             req,
             int(tid),
-            enable_mode_b_fallback=(mode in ("sdl_hybrid_v1", "sdl_full_bidir")),
-            enable_maintenance_flush=(mode == "sdl_full_bidir"),
+            enable_mode_b_fallback=False,
+            enable_maintenance_flush=False,
         )
         if not torch.isfinite(last_logits).all():
             nan_count += 1
+
+    # Reset FSM cleanly at the assistant generation boundary (detect if prompt ends inside <think>)
+    prompt_in_think = False
+    for tid in prompt_ids:
+        if tid in special_ids.think_open_ids:
+            prompt_in_think = True
+        elif tid in special_ids.think_close_ids:
+            prompt_in_think = False
+    fsm.reset_for_generation(in_think=prompt_in_think)
 
     assert last_logits is not None
     gen_ids: list[int] = []
@@ -330,53 +393,85 @@ def generate_self_built_sdl(
     draft_prob_buf: list[torch.Tensor] = []
     ema_surp = 0.0
     stop_reason = "physics_context_limit" if debug_step_limit is None else "debug_step_limit"
-    saw_think_close_hybrid = False
+    saw_think_close = not prompt_in_think
 
-    nxt = int(torch.argmax(last_logits, dim=-1).item())
+    nxt = (
+        int(forced_token_stream[0])
+        if forced_token_stream is not None and len(forced_token_stream) > 0
+        else int(torch.argmax(last_logits, dim=-1).item())
+    )
     for step in range(step_cap):
         gen_ids.append(nxt)
         k_hist[req.active_k] = k_hist.get(req.active_k, 0) + 1
+        if saw_think_close:
+            answer_toks += 1
+            answer_k_sum += req.active_k
+        else:
+            think_toks += 1
+            think_k_sum += req.active_k
 
         if nxt in special_ids.eos_ids and nxt != 0:
             stop_reason = "eos"
             break
 
-        # Strict repetition-loop detection (zero false positives on code/CoT)
-        if step >= 47:
+        # Strict repetition-loop detection every 32 steps + zero-false-positive n-gram collapse guard
+        if step >= 47 and (step % 32 == 31) and forced_token_stream is None:
             is_loop, _ = d2t.detect_genuine_repetition_loop(
                 gen_ids, prompt_ids, think_end_id=think_end_id
             )
+            if not is_loop and len(gen_ids) >= 4096 and (len(gen_ids) % 128 == 0):
+                w = gen_ids[-2048:]
+                g8 = [tuple(w[i : i + 8]) for i in range(len(w) - 7)]
+                if len(set(g8)) / max(1, len(g8)) < 0.25:
+                    is_loop = True
+            if not is_loop and len(gen_ids) >= 8192 and (len(gen_ids) % 128 == 0):
+                w = gen_ids[-4096:]
+                g6 = [tuple(w[i : i + 6]) for i in range(len(w) - 5)]
+                if len(set(g6)) / max(1, len(g6)) < 0.30:
+                    is_loop = True
             if is_loop:
                 stop_reason = "repetition_loop"
                 break
 
         fsm_dec = fsm.step(nxt)
+        just_closed_think = nxt in special_ids.think_close_ids
+        if just_closed_think:
+            saw_think_close = True
 
         # Mode-specific dynamic depth transitions BEFORE stepping next token
         if mode == "sdl_hybrid_v1":
-            if nxt in special_ids.think_close_ids:
-                saw_think_close_hybrid = True
-                if req.active_k == 4:
-                    if hybrid_post_think == "mode_c_k2":
-                        # Winning Arm 4b: immediate Deep-Anchor (0,3)->(0,1) K=2 post-</think>
-                        engine.deescalate(req, after_think_close=True, force_immediate=True)
-                    else:
-                        # Winning Arm 2b: Mode B a=4 + mandatory 3-token conv1d grace window
-                        engine.deescalate(req, after_think_close=True, force_immediate=False)
-            elif saw_think_close_hybrid and fsm_dec.pin_k4 and req.active_k < 4:
-                # Re-escalate cleanly on post-answer <tool_call> or JSON structural boundaries
-                engine.backfill_upward(req, target_k=4, run_lm_head=False)
-                escalations += 1
+            # Clean unidirectional post-</think> de-escalation: NEVER re-escalate on code fences,
+            # Python `{}` dicts/sets, or think_flush_remaining!
+            if just_closed_think and req.active_k == 4:
+                if hybrid_post_think == "mode_c_k2":
+                    # Winning Arm 4b: immediate Deep-Anchor (0,3)->(0,1) K=2 post-</think>
+                    engine.deescalate(req, after_think_close=True, force_immediate=True, target_k=2)
+                else:
+                    # Winning Arm 2b: Mode B a=4 + mandatory 3-token conv1d grace window
+                    engine.deescalate(req, after_think_close=True, force_immediate=False, target_k=1)
 
         # Step the token through SDLEngine
+        # Note: in `sdl_full_bidir` with a calibrated dual-tap probe, the probe already consumes
+        # entropy + varentropy + margin inside its 10 FP32 scalars, so disable the uncalibrated
+        # raw-entropy Mode B fallback to prevent thrashing against AsymmetricHysteresisController.
+        use_mb_fallback = (
+            (mode == "sdl_hybrid_v1" and hybrid_post_think == "mode_b")
+            or (mode == "sdl_full_bidir" and probe is None and req.mode_b_active)
+        )
         step_logits, step_diag = engine.step_token(
             req,
             nxt,
-            enable_mode_b_fallback=(mode in ("sdl_hybrid_v1", "sdl_full_bidir")),
+            enable_mode_b_fallback=use_mb_fallback,
             enable_maintenance_flush=(mode == "sdl_full_bidir"),
         )
         if not torch.isfinite(step_logits).all():
             nan_count += 1
+        if step_diag.get("mode_b_fallback_triggered"):
+            escalations += 1
+            hyst.current_k = req.active_k
+            hyst.dwell_tokens = 0
+            if saw_think_close:
+                esc_after_think += 1
 
         probs_cur = F.softmax(step_logits.float(), dim=-1).squeeze(0)
         if req.active_k == 1 and mode == "sdl_full_bidir":
@@ -385,82 +480,109 @@ def generate_self_built_sdl(
 
         # Full bidirectional trigger stack (`sdl_full_bidir`)
         if mode == "sdl_full_bidir":
-            if probe is not None and req.last_h13 is not None and req.last_h37_pass1 is not None:
-                sc = Rank32DualTapTriggerProbe.extract_online_scalars(
-                    step_logits,
-                    req.last_h13[:, -1, :],
-                    req.last_h37_pass1[:, -1, :],
-                    ema_surprisal=ema_surp,
-                    mean_gdp_innov_norm=req.last_gdp_innov_norm,
-                    max_forget_flush=req.last_max_forget_flush,
-                    fsm_flags=fsm_dec.flags_fp32,
-                )
-                p_gt1_t, p_eq4_t = probe(req.last_h13[:, -1, :], req.last_h37_pass1[:, -1, :], sc)
-                p_gt1 = float(p_gt1_t.item())
-                p_eq4 = float(p_eq4_t.item())
-            else:
-                # Zero-probe entropy fallback signal
-                h_norm = step_diag["entropy"] / max(1.0, math.log(max(2, step_logits.shape[-1])))
-                p_gt1 = min(1.0, max(0.0, h_norm))
-                p_eq4 = min(1.0, max(0.0, h_norm))
-
-            h_dec = hyst.step(
-                p_gt1=p_gt1,
-                p_eq4=p_eq4,
-                fsm_decision=fsm_dec,
-                cos_h37_3_4=req.last_cos_3_4 if req.active_k == 4 else 1.0,
-                unbackfilled_len=len(req.h13_ring),
-            )
-
-            if h_dec.target_k > req.active_k:
-                # Upward escalation via exact 4-pass+Coda WY backfill + optional SVB/SBOK check
-                m_buf = len(req.h13_ring)
-                if (
-                    bidir_verifier == "judi"
-                    and m_buf > 0
-                    and len(draft_tok_buf) == m_buf
-                    and h_dec.target_k == 4
-                ):
-                    h_buf_saved = req.h13_ring.get_window(m_buf, dtype=engine.model_dtype)
-                    q_stack = torch.stack(draft_prob_buf, dim=0)
-                    j_res = engine.verify_and_commit_backfill_judi(
-                        req, draft_tok_buf, q_stack, judi_svb, target_k=4
+            if just_closed_think:
+                # Transition cleanly post-</think> into Deep-Anchor K=2 (or K=1 if mode_b)
+                # without letting the `</think>` boundary token's `on_special_boundary` flag
+                # immediately bounce `hyst` back to K=4!
+                post_k = 2 if hybrid_post_think == "mode_c_k2" else 1
+                if req.active_k > post_k:
+                    res_pt = engine.deescalate(
+                        req,
+                        after_think_close=True,
+                        force_immediate=(post_k == 2),
+                        target_k=post_k,
                     )
-                    if j_res["first_reject_idx"] is not None:
-                        judi_rollbacks += 1
-                    acc = int(j_res["accepted_count"])
-                    if acc < m_buf:
-                        # Re-sync Core + Coda over the remaining already-emitted self-built tokens
-                        # so Prelude/Core/Coda stay 100% length- and state-aligned!
-                        rem_h = h_buf_saved[:, acc:, :]
-                        engine._run_core_and_coda_once(
-                            rem_h, k=4, cache=req.active_cache, run_lm_head=False, req_for_diag=req
-                        )
-                        req.seq_len += m_buf - acc
-                        req.k4_anchor_pos = req.seq_len
-                        engine._snapshot_k4_anchors(req, include_pass2=False)
-                elif bidir_verifier == "sbok" and m_buf > 0 and len(draft_tok_buf) == m_buf:
-                    bf_out = engine.backfill_upward(req, target_k=h_dec.target_k, run_lm_head=True)
-                    if bf_out["logits"] is not None:
-                        p_k4 = F.softmax(bf_out["logits"].squeeze(0).float(), dim=-1)
-                        q_stack = torch.stack(draft_prob_buf, dim=0)
-                        sb_dec = sbok_ver.verify(draft_tok_buf, q_stack, p_k4)
-                        sbok_relaxed += len(sb_dec.relaxed_accept_indices)
+                    if res_pt.get("deescalated"):
+                        hyst.current_k = req.active_k
+                        hyst.dwell_tokens = 0
+                        draft_tok_buf.clear()
+                        draft_prob_buf.clear()
+            else:
+                if probe is not None and req.last_h13 is not None and req.last_h37_pass1 is not None:
+                    sc = Rank32DualTapTriggerProbe.extract_online_scalars(
+                        step_logits,
+                        req.last_h13[:, -1, :],
+                        req.last_h37_pass1[:, -1, :],
+                        ema_surprisal=ema_surp,
+                        mean_gdp_innov_norm=req.last_gdp_innov_norm,
+                        max_forget_flush=req.last_max_forget_flush,
+                        fsm_flags=fsm_dec.flags_fp32,
+                    )
+                    p_gt1_t, p_eq4_t = probe(req.last_h13[:, -1, :], req.last_h37_pass1[:, -1, :], sc)
+                    p_gt1 = float(p_gt1_t.item())
+                    p_eq4 = float(p_eq4_t.item())
                 else:
-                    engine.backfill_upward(req, target_k=h_dec.target_k, run_lm_head=False)
-                draft_tok_buf.clear()
-                draft_prob_buf.clear()
-                escalations += 1
-            elif h_dec.target_k < req.active_k:
-                engine.deescalate(
-                    req,
-                    after_think_close=True,
-                    force_immediate=(hybrid_post_think == "mode_c_k2"),
-                )
-                draft_tok_buf.clear()
-                draft_prob_buf.clear()
+                    # Zero-probe entropy fallback signal
+                    h_norm = step_diag["entropy"] / max(1.0, math.log(max(2, step_logits.shape[-1])))
+                    p_gt1 = min(1.0, max(0.0, h_norm))
+                    p_eq4 = min(1.0, max(0.0, h_norm))
 
-        nxt = int(torch.argmax(step_logits, dim=-1).item())
+                h_dec = hyst.step(
+                    p_gt1=p_gt1,
+                    p_eq4=p_eq4,
+                    fsm_decision=fsm_dec,
+                    cos_h37_3_4=req.last_cos_3_4 if req.active_k == 4 else 1.0,
+                    unbackfilled_len=len(req.h13_ring),
+                )
+
+                if h_dec.target_k > req.active_k:
+                    # Upward escalation via exact 4-pass+Coda WY backfill + optional SVB/SBOK check
+                    m_buf = len(req.h13_ring)
+                    if (
+                        bidir_verifier == "judi"
+                        and m_buf > 0
+                        and len(draft_tok_buf) == m_buf
+                        and h_dec.target_k == 4
+                    ):
+                        h_buf_saved = req.h13_ring.get_window(m_buf, dtype=engine.model_dtype)
+                        q_stack = torch.stack(draft_prob_buf, dim=0)
+                        j_res = engine.verify_and_commit_backfill_judi(
+                            req, draft_tok_buf, q_stack, judi_svb, target_k=4
+                        )
+                        if j_res["first_reject_idx"] is not None:
+                            judi_rollbacks += 1
+                        acc = int(j_res["accepted_count"])
+                        if acc < m_buf:
+                            # Re-sync Core + Coda over the remaining already-emitted self-built tokens
+                            # so Prelude/Core/Coda stay 100% length- and state-aligned!
+                            rem_h = h_buf_saved[:, acc:, :]
+                            engine._run_core_and_coda_once(
+                                rem_h, k=4, cache=req.active_cache, run_lm_head=False, req_for_diag=req
+                            )
+                            req.seq_len += m_buf - acc
+                            req.k4_anchor_pos = req.seq_len
+                            engine._snapshot_k4_anchors(req, include_pass2=False)
+                    elif bidir_verifier == "sbok" and m_buf > 0 and len(draft_tok_buf) == m_buf:
+                        bf_out = engine.backfill_upward(req, target_k=h_dec.target_k, run_lm_head=True)
+                        if bf_out["logits"] is not None:
+                            p_k4 = F.softmax(bf_out["logits"].squeeze(0).float(), dim=-1)
+                            q_stack = torch.stack(draft_prob_buf, dim=0)
+                            sb_dec = sbok_ver.verify(draft_tok_buf, q_stack, p_k4)
+                            sbok_relaxed += len(sb_dec.relaxed_accept_indices)
+                    else:
+                        engine.backfill_upward(req, target_k=h_dec.target_k, run_lm_head=False)
+                    draft_tok_buf.clear()
+                    draft_prob_buf.clear()
+                    escalations += 1
+                    if saw_think_close:
+                        esc_after_think += 1
+                elif h_dec.target_k < req.active_k:
+                    engine.deescalate(
+                        req,
+                        after_think_close=saw_think_close,
+                        force_immediate=(h_dec.target_k == 2 or not saw_think_close),
+                        target_k=h_dec.target_k,
+                    )
+                    draft_tok_buf.clear()
+                    draft_prob_buf.clear()
+
+        if forced_token_stream is not None:
+            if step + 1 < len(forced_token_stream):
+                nxt = int(forced_token_stream[step + 1])
+            else:
+                break
+        else:
+            nxt = int(torch.argmax(step_logits, dim=-1).item())
         nll_nxt = -math.log(max(float(probs_cur[nxt].item()), 1e-12))
         ema_surp = nll_nxt if step == 0 else (0.20 * nll_nxt + 0.80 * ema_surp)
 
@@ -468,6 +590,8 @@ def generate_self_built_sdl(
     n_gen = len(gen_ids)
     total_k_tok = sum(k * cnt for k, cnt in k_hist.items())
     mean_k = (total_k_tok / n_gen) if n_gen > 0 else float(init_k)
+    mean_k_th = (think_k_sum / think_toks) if think_toks > 0 else 0.0
+    mean_k_ans = (answer_k_sum / answer_toks) if answer_toks > 0 else 0.0
 
     text = ""
     if tokenizer is not None:
@@ -496,6 +620,11 @@ def generate_self_built_sdl(
         sbok_relaxed_accepts=sbok_relaxed,
         prelude_recompute_count=req.prelude_recompute_count,
         nan_count=nan_count,
+        think_tokens=think_toks,
+        answer_tokens=answer_toks,
+        mean_k_think=round(mean_k_th, 4),
+        mean_k_answer=round(mean_k_ans, 4),
+        esc_after_think=esc_after_think,
     )
 
 
@@ -713,6 +842,7 @@ def run_benchmark_suite(
     grade_code: bool = True,
     kv_quant: str = "bf16",
     debug_step_limit: int | None = None,
+    out_json_incremental: str | Path | None = None,
 ) -> dict[str, Any]:
     """Execute end-to-end self-built SDL benchmark across requested modes and return JSON receipt."""
     device = next(model.parameters()).device
@@ -812,17 +942,31 @@ def run_benchmark_suite(
             if gen.stop_reason == "repetition_loop":
                 total_loops += 1
 
+            print(
+                f"[sdl-bench] mode={mode:14s} task={idx+1:2d}/{len(tasks)} id={task.get('task_id', idx)} "
+                f"pass={str(passed):5s} tok={gen.generated_tokens:5d} (th={gen.think_tokens}/ans={gen.answer_tokens}) "
+                f"wall={gen.wall_clock_s:6.1f}s tok/s={gen.tok_per_s:5.1f} "
+                f"mean_k={gen.mean_effective_k:.2f} (th={gen.mean_k_think:.2f}/ans={gen.mean_k_answer:.2f}) "
+                f"esc={gen.escalations} deesc={gen.deescalations} stop={gen.stop_reason}",
+                flush=True,
+            )
             per_task.append(
                 {
                     "task_id": str(task.get("task_id", f"task_{idx}")),
                     "passed": passed,
                     "grade_note": grade_note,
                     "generated_tokens": gen.generated_tokens,
+                    "think_tokens": gen.think_tokens,
+                    "answer_tokens": gen.answer_tokens,
                     "wall_clock_s": gen.wall_clock_s,
                     "tok_per_s": gen.tok_per_s,
                     "mean_effective_k": gen.mean_effective_k,
+                    "mean_k_think": gen.mean_k_think,
+                    "mean_k_answer": gen.mean_k_answer,
+                    "k_histogram": gen.k_histogram,
                     "stop_reason": gen.stop_reason,
                     "escalations": gen.escalations,
+                    "esc_after_think": gen.esc_after_think,
                     "deescalations": gen.deescalations,
                     "backfill_count": gen.backfill_count,
                     "backfill_tokens": gen.backfill_tokens,
@@ -851,6 +995,18 @@ def run_benchmark_suite(
             "nan_count": total_nans,
             "tasks": per_task,
         }
+        print(
+            f"[sdl-bench] === MODE DONE {mode}: pass={n_passed}/{len(tasks)} "
+            f"mean_k={report['modes'][mode]['mean_effective_k']:.3f} "
+            f"toks={total_toks:,} wall={total_wall:.1f}s ({report['modes'][mode]['agg_tok_per_s']:.1f} tok/s) ===",
+            flush=True,
+        )
+        if out_json_incremental is not None:
+            op = Path(out_json_incremental)
+            op.parent.mkdir(parents=True, exist_ok=True)
+            tmp_op = op.with_suffix(op.suffix + ".tmp")
+            tmp_op.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            tmp_op.replace(op)
 
     # Compute comparative length ratio lambda = L_mode / L_k4 & wall-clock / tokens-to-solution speedup
     if "fixed_k4" in report["modes"]:
@@ -889,13 +1045,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--bidir-verifier", type=str, default="judi", choices=("judi", "sbok", "none"))
     ap.add_argument("--out-json", type=str, required=True, help="Output JSON receipt path.")
     ap.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
-    ap.add_argument("--dtype", type=str, default="bfloat16", choices=("bfloat16", "float32"))
+    ap.add_argument("--dtype", type=str, default="auto", choices=("auto", "bfloat16", "float16", "float32"))
     ap.add_argument("--kv-quant", type=str, default="bf16")
     ap.add_argument("--skip-needle", action="store_true")
     ap.add_argument("--no-grade", action="store_true")
     args = ap.parse_args(argv)
 
-    dt = torch.bfloat16 if args.dtype == "bfloat16" else torch.float32
+    dt = resolve_torch_dtype(args.dtype, args.device)
     resolved_dir = resolve_dory2_model_dir(args.model_dir)
     tok = load_sdl_tokenizer(resolved_dir)
     model = d2t.Dory2ForCausalLM.from_pretrained_safetensors(
@@ -921,6 +1077,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         grade_code=not args.no_grade,
         kv_quant=args.kv_quant,
         debug_step_limit=None,  # ZERO artificial token cap on live runs!
+        out_json_incremental=args.out_json,
     )
     out_p = Path(args.out_json)
     out_p.parent.mkdir(parents=True, exist_ok=True)
