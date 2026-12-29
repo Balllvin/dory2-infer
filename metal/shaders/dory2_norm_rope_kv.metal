@@ -155,6 +155,27 @@ kernel void d2_loop_state_update_bias(
     state[idx] = fma(exit_gate[gid.x] * beta, x[idx] - st, st);
 }
 
+kernel void d2_loop_state_update_bias_idx(
+    device float*          state          [[buffer(0)]],
+    device const float*    x              [[buffer(1)]],
+    device const float*    proj_out       [[buffer(2)]],
+    device const float*    proj_bias      [[buffer(3)]],
+    device const float*    base_alpha_raw [[buffer(4)]],
+    device const float*    exit_gate      [[buffer(5)]],
+    device const uint32_t* active_mask    [[buffer(6)]],
+    constant D2NormArgs&   args           [[buffer(7)]],
+    device const uint32_t* row_ids        [[buffer(8)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= args.dim || gid.y >= args.n_rows) return;
+    if (active_mask[gid.y] == 0u) return;
+    const uint64_t idx = (uint64_t)gid.y * args.dim + gid.x;
+    const uint64_t gidx = (uint64_t)row_ids[gid.y] * args.dim + gid.x;
+    const float beta = d2_sigmoid(proj_out[idx] + proj_bias[gid.x]) * d2_softplus(base_alpha_raw[gid.x]);
+    const float st = state[idx];
+    state[idx] = fma(exit_gate[gidx] * beta, x[idx] - st, st);
+}
+
 kernel void d2_embed_lookup(
     device const uint8_t* table [[buffer(0)]],
     device const int32_t* toks  [[buffer(1)]],
@@ -416,6 +437,71 @@ kernel void d2_rmsnorm_adaln_f32_f16(
     }
 }
 
+kernel void d2_rmsnorm_adaln_f32_f16_idx(
+    device const float*    x       [[buffer(0)]],
+    device const float*    w       [[buffer(1)]],
+    device const float*    scale   [[buffer(2)]],
+    device const float*    shift   [[buffer(3)]],
+    device float*          y_f32   [[buffer(4)]],
+    device half*           y_f16   [[buffer(5)]],
+    constant D2NormArgs&   args    [[buffer(6)]],
+    device const uint32_t* row_ids [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]], uint tiisg [[thread_index_in_simdgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]])
+{
+    if (tgid >= args.n_rows) return;
+    threadgroup float scratch[32];
+    const uint D = args.dim, tid = sgitg * 32u + tiisg, stride = n_sg * 32u;
+    const uint64_t roff = (uint64_t)row_ids[tgid] * D;
+    device const float* xr = x + (uint64_t)tgid * D;
+    device const float* sc = scale + roff;
+    device const float* sh = shift + roff;
+    device float* yf = y_f32 + (uint64_t)tgid * D;
+    device half*  yh = y_f16 + (uint64_t)tgid * D;
+    float ss = 0.0f;
+    if ((D & 3u) == 0u) {
+        const uint D4 = D >> 2;
+        device const float4* x4 = (device const float4*)xr;
+        device const float4* w4 = (device const float4*)w;
+        device const float4* sc4 = (device const float4*)sc;
+        device const float4* sh4 = (device const float4*)sh;
+        device float4* yf4 = (device float4*)yf;
+        device half4*  yh4 = (device half4*)yh;
+        if (D4 <= stride * 4u) {
+            float4 v_reg[4];
+            uint nr = 0u;
+            for (uint i = tid; i < D4; i += stride) {
+                const float4 v = x4[i];
+                v_reg[nr++] = v;
+                ss += dot(v, v);
+            }
+            const float inv = metal::rsqrt(d2_tg_sum_f32(ss, tiisg, sgitg, n_sg, scratch) / (float)D + args.eps);
+            uint k = 0u;
+            for (uint i = tid; i < D4; i += stride) {
+                const float4 y = fma(sc4[i], v_reg[k++] * inv * w4[i], sh4[i]);
+                yf4[i] = y;
+                yh4[i] = half4(y);
+            }
+        } else {
+            for (uint i = tid; i < D4; i += stride) { const float4 v = x4[i]; ss += dot(v, v); }
+            const float inv = metal::rsqrt(d2_tg_sum_f32(ss, tiisg, sgitg, n_sg, scratch) / (float)D + args.eps);
+            for (uint i = tid; i < D4; i += stride) {
+                const float4 y = fma(sc4[i], x4[i] * inv * w4[i], sh4[i]);
+                yf4[i] = y;
+                yh4[i] = half4(y);
+            }
+        }
+    } else {
+        for (uint i = tid; i < D; i += stride) { float v = xr[i]; ss = fma(v, v, ss); }
+        const float inv = metal::rsqrt(d2_tg_sum_f32(ss, tiisg, sgitg, n_sg, scratch) / (float)D + args.eps);
+        for (uint i = tid; i < D; i += stride) {
+            float y = fma(sc[i], xr[i] * inv * w[i], sh[i]);
+            yf[i] = y;
+            yh[i] = (half)y;
+        }
+    }
+}
+
 // Fused gated residual add + AdaLN RMSNorm (saves 1 full DRAM round-trip per conditioned layer!)
 // x += prev_gate * prev_y; y = scale * rms_norm(x, w) + shift
 kernel void d2_res_rmsnorm_adaln_f32_f16(
@@ -490,6 +576,83 @@ kernel void d2_res_rmsnorm_adaln_f32_f16(
     }
 }
 
+kernel void d2_res_rmsnorm_adaln_f32_f16_idx(
+    device float*          x         [[buffer(0)]],
+    device const float*    prev_y    [[buffer(1)]],
+    device const float*    prev_gate [[buffer(2)]],
+    device const float*    w         [[buffer(3)]],
+    device const float*    scale     [[buffer(4)]],
+    device const float*    shift     [[buffer(5)]],
+    device float*          y_f32     [[buffer(6)]],
+    device half*           y_f16     [[buffer(7)]],
+    constant D2NormArgs&   args      [[buffer(8)]],
+    device const uint32_t* row_ids   [[buffer(9)]],
+    uint tgid [[threadgroup_position_in_grid]], uint tiisg [[thread_index_in_simdgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]])
+{
+    if (tgid >= args.n_rows) return;
+    threadgroup float scratch[32];
+    const uint D = args.dim, tid = sgitg * 32u + tiisg, stride = n_sg * 32u;
+    const uint64_t base = (uint64_t)tgid * D;
+    const uint64_t roff = (uint64_t)row_ids[tgid] * D;
+    device const float* pg = prev_gate + roff;
+    device const float* sc = scale + roff;
+    device const float* sh = shift + roff;
+    float ss = 0.0f;
+    if ((D & 3u) == 0u) {
+        const uint D4 = D >> 2;
+        device float4* x4 = (device float4*)(x + base);
+        device const float4* py4 = (device const float4*)(prev_y + base);
+        device const float4* pg4 = (device const float4*)pg;
+        device const float4* w4  = (device const float4*)w;
+        device const float4* sc4 = (device const float4*)sc;
+        device const float4* sh4 = (device const float4*)sh;
+        device float4* yf4 = (device float4*)(y_f32 + base);
+        device half4*  yh4 = (device half4*)(y_f16 + base);
+        if (D4 <= stride * 4u) {
+            float4 v_reg[4];
+            uint nr = 0u;
+            for (uint i = tid; i < D4; i += stride) {
+                const float4 v = fma(pg4[i], py4[i], x4[i]);
+                x4[i] = v;
+                v_reg[nr++] = v;
+                ss += dot(v, v);
+            }
+            const float inv = metal::rsqrt(d2_tg_sum_f32(ss, tiisg, sgitg, n_sg, scratch) / (float)D + args.eps);
+            uint k = 0u;
+            for (uint i = tid; i < D4; i += stride) {
+                const float4 y = fma(sc4[i], v_reg[k++] * inv * w4[i], sh4[i]);
+                yf4[i] = y;
+                yh4[i] = half4(y);
+            }
+        } else {
+            for (uint i = tid; i < D4; i += stride) {
+                const float4 v = fma(pg4[i], py4[i], x4[i]);
+                x4[i] = v;
+                ss += dot(v, v);
+            }
+            const float inv = metal::rsqrt(d2_tg_sum_f32(ss, tiisg, sgitg, n_sg, scratch) / (float)D + args.eps);
+            for (uint i = tid; i < D4; i += stride) {
+                const float4 y = fma(sc4[i], x4[i] * inv * w4[i], sh4[i]);
+                yf4[i] = y;
+                yh4[i] = half4(y);
+            }
+        }
+    } else {
+        for (uint i = tid; i < D; i += stride) {
+            const float v = fma(pg[i], prev_y[base + i], x[base + i]);
+            x[base + i] = v;
+            ss = fma(v, v, ss);
+        }
+        const float inv = metal::rsqrt(d2_tg_sum_f32(ss, tiisg, sgitg, n_sg, scratch) / (float)D + args.eps);
+        for (uint i = tid; i < D; i += stride) {
+            const float y = fma(sc[i], x[base + i] * inv * w[i], sh[i]);
+            y_f32[base + i] = y;
+            y_f16[base + i] = (half)y;
+        }
+    }
+}
+
 kernel void d2_mul_gate_f32_to_f16(
     device const float* x    [[buffer(0)]],
     device const float* gate [[buffer(1)]],
@@ -502,6 +665,20 @@ kernel void d2_mul_gate_f32_to_f16(
     out[idx] = (half)(x[idx] * gate[gid.x]);
 }
 
+kernel void d2_mul_gate_f32_to_f16_idx(
+    device const float*    x       [[buffer(0)]],
+    device const float*    gate    [[buffer(1)]],
+    device half*           out     [[buffer(2)]],
+    constant D2NormArgs&   args    [[buffer(3)]],
+    device const uint32_t* row_ids [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= args.dim || gid.y >= args.n_rows) return;
+    const uint64_t idx = (uint64_t)gid.y * args.dim + gid.x;
+    const uint64_t gidx = (uint64_t)row_ids[gid.y] * args.dim + gid.x;
+    out[idx] = (half)(x[idx] * gate[gidx]);
+}
+
 kernel void d2_gated_res_add(
     device float*       x    [[buffer(0)]],
     device const float* y    [[buffer(1)]],
@@ -512,6 +689,20 @@ kernel void d2_gated_res_add(
     if (gid.x >= args.dim || gid.y >= args.n_rows) return;
     const uint64_t idx = (uint64_t)gid.y * args.dim + gid.x;
     x[idx] = fma(gate[gid.x], y[idx], x[idx]);
+}
+
+kernel void d2_gated_res_add_idx(
+    device float*          x       [[buffer(0)]],
+    device const float*    y       [[buffer(1)]],
+    device const float*    gate    [[buffer(2)]],
+    constant D2NormArgs&   args    [[buffer(3)]],
+    device const uint32_t* row_ids [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= args.dim || gid.y >= args.n_rows) return;
+    const uint64_t idx = (uint64_t)gid.y * args.dim + gid.x;
+    const uint64_t gidx = (uint64_t)row_ids[gid.y] * args.dim + gid.x;
+    x[idx] = fma(gate[gidx], y[idx], x[idx]);
 }
 
 kernel void d2_loop_seam_entry(
@@ -543,6 +734,40 @@ kernel void d2_loop_seam_entry(
     for (uint i = tid; i < D; i += stride) {
         float nrm = loop_input[base + i] * inv * entry_w[i];
         x_out[base + i] = fma(entry_scale[i], nrm, fma(input_mix[i], h_in[base + i], entry_shift[i]));
+    }
+}
+
+kernel void d2_loop_seam_entry_idx(
+    device const float*    state       [[buffer(0)]],
+    device const float*    h_in        [[buffer(1)]],
+    device const float*    entry_w     [[buffer(2)]],
+    device const float*    entry_scale [[buffer(3)]],
+    device const float*    entry_shift [[buffer(4)]],
+    device const float*    input_mix   [[buffer(5)]],
+    device float*          loop_input  [[buffer(6)]],
+    device float*          x_out       [[buffer(7)]],
+    constant D2SeamArgs&   args        [[buffer(8)]],
+    device const uint32_t* row_ids     [[buffer(9)]],
+    uint tgid [[threadgroup_position_in_grid]], uint tiisg [[thread_index_in_simdgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]], uint n_sg [[simdgroups_per_threadgroup]])
+{
+    if (tgid >= args.n_tokens) return;
+    threadgroup float scratch[32];
+    const uint D = args.hidden_size, tid = sgitg * 32u + tiisg, stride = n_sg * 32u;
+    const uint64_t base = (uint64_t)tgid * D;
+    float ss = 0.0f;
+    for (uint i = tid; i < D; i += stride) {
+        float li = state[base + i] + h_in[base + i];
+        loop_input[base + i] = li;
+        if (args.t_gt_0 != 0u) ss = fma(li, li, ss);
+        else x_out[base + i] = li;
+    }
+    if (args.t_gt_0 == 0u) return;
+    const uint64_t roff = (uint64_t)row_ids[tgid] * D;
+    const float inv = metal::rsqrt(d2_tg_sum_f32(ss, tiisg, sgitg, n_sg, scratch) / (float)D + args.eps);
+    for (uint i = tid; i < D; i += stride) {
+        float nrm = loop_input[base + i] * inv * entry_w[i];
+        x_out[base + i] = fma(entry_scale[roff + i], nrm, fma(input_mix[roff + i], h_in[base + i], entry_shift[roff + i]));
     }
 }
 

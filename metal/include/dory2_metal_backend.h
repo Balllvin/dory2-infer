@@ -89,7 +89,7 @@ dory2_status_t dory2_mac_forward_logits(
     bool                 reset_state,
     float               *out_last_logits /* [vocab_size] */);
 
-/* Multi-slot continuous-batching entry point (groups active slots by loops) */
+/* Multi-slot continuous-batching entry point (groups active slots by lora_id for single-sweep mixed-depth decode) */
 dory2_status_t dory2_mac_generate_batch(
     dory2_mac_backend_t       *b,
     const dory2_gen_request_t *reqs,

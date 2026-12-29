@@ -332,7 +332,8 @@ struct dory2_mac_backend {
     uint32_t             *host_bt_arr;
     int32_t              *host_pos_arr;
     uint32_t             *host_kvl_arr;
-    dory2_metal_buf_t    *s_toks, *s_pos, *s_bt_off, *s_kv_len, *s_block_table, *s_slot_ids;
+    uint32_t             *host_loop_row_arr;
+    dory2_metal_buf_t    *s_toks, *s_pos, *s_bt_off, *s_kv_len, *s_block_table, *s_slot_ids, *s_loop_row_ids;
     dory2_metal_buf_t    *s_h_in, *s_state, *s_loop_in, *s_x, *s_y, *s_y_f16;
     dory2_metal_buf_t    *s_ad_r, *s_ad_r_f16, *s_ad_out, *s_sp_out, *s_lora_mid;
     dory2_metal_buf_t    *s_mlp_h, *s_mlp_h_f16;
@@ -347,6 +348,7 @@ struct dory2_mac_backend {
     /* Compiled pipelines */
     dory2_metal_pipe_t *p_fill_f32, *p_embed, *p_rmsnorm_f16, *p_adaln, *p_res_rmsnorm_adaln;
     dory2_metal_pipe_t *p_mul_gate_f16, *p_gated_res_add, *p_seam, *p_state_upd_bias;
+    dory2_metal_pipe_t *p_adaln_idx, *p_res_rmsnorm_adaln_idx, *p_mul_gate_f16_idx, *p_gated_res_add_idx, *p_seam_idx, *p_state_upd_bias_idx;
     dory2_metal_pipe_t *p_add_f32, *p_add_f16, *p_relu2_f16, *p_cast_f16, *p_gn_silu;
     dory2_metal_pipe_t *p_kv_store, *p_kv_store_asym, *p_fa_dec, *p_fa_dec_gqa3, *p_fa_dec_gqa3_sink, *p_fa_prefill_gqa3, *p_fa_prefill_gqa3_nax_f16, *p_fa_red, *p_fa_red_f16;
     dory2_metal_pipe_t *p_gemv_m1, *p_gemv_smalln_m1, *p_gemv_q4_smalln_m1, *p_gemv_q8_smalln_m1, *p_gemv_bf16_smalln_m1;
@@ -1012,6 +1014,12 @@ static dory2_status_t compile_all_pipelines(dory2_mac_backend_t *b) {
     st = chk_st(st, dory2_metal_get_pipeline(b->metal, "norm", "d2_gated_res_add", 256u, &b->p_gated_res_add));
     st = chk_st(st, dory2_metal_get_pipeline(b->metal, "norm", "d2_loop_seam_entry", 256u, &b->p_seam));
     st = chk_st(st, dory2_metal_get_pipeline(b->metal, "norm", "d2_loop_state_update_bias", 256u, &b->p_state_upd_bias));
+    st = chk_st(st, dory2_metal_get_pipeline(b->metal, "norm", "d2_rmsnorm_adaln_f32_f16_idx", 256u, &b->p_adaln_idx));
+    (void)dory2_metal_get_pipeline(b->metal, "norm", "d2_res_rmsnorm_adaln_f32_f16_idx", 256u, &b->p_res_rmsnorm_adaln_idx);
+    st = chk_st(st, dory2_metal_get_pipeline(b->metal, "norm", "d2_mul_gate_f32_to_f16_idx", 256u, &b->p_mul_gate_f16_idx));
+    st = chk_st(st, dory2_metal_get_pipeline(b->metal, "norm", "d2_gated_res_add_idx", 256u, &b->p_gated_res_add_idx));
+    st = chk_st(st, dory2_metal_get_pipeline(b->metal, "norm", "d2_loop_seam_entry_idx", 256u, &b->p_seam_idx));
+    st = chk_st(st, dory2_metal_get_pipeline(b->metal, "norm", "d2_loop_state_update_bias_idx", 256u, &b->p_state_upd_bias_idx));
     st = chk_st(st, dory2_metal_get_pipeline(b->metal, "norm", "d2_add_scaled_f32", 256u, &b->p_add_f32));
     st = chk_st(st, dory2_metal_get_pipeline(b->metal, "norm", "d2_add_f32_to_f16", 256u, &b->p_add_f16));
     st = chk_st(st, dory2_metal_get_pipeline(b->metal, "norm", "d2_relu2_f32_to_f16", 256u, &b->p_relu2_f16));
@@ -2272,16 +2280,17 @@ static dory2_router_turn_meta_t req_to_router_turn_meta(const dory2_gen_request_
     return tm;
 }
 
-static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_token_t *toks,
-                                          const int32_t *pos_in, const uint32_t *slot_ids_in,
-                                          const uint32_t *kvl_in, uint32_t n_seqs, uint32_t seq_tok_len,
-                                          uint32_t loops, int32_t lora_id, bool is_draft_cache, bool need_all_logits,
-                                          uint32_t snap_off, uint32_t snap_count,
-                                          float *out_logits_opt, dory2_token_t *out_argmax_opt,
-                                          const d2_sh_sample_cfg_t *samp_cfgs_opt, float *out_probs_opt,
-                                          double *out_gpu_ms,
-                                          d2_fwd_phase_t phase, const float *h13_override_opt,
-                                          d2_dyn_route_hook_t *dyn_hook_opt) {
+static dory2_status_t run_forward_exec_core(dory2_mac_backend_t *b, const dory2_token_t *toks,
+                                            const int32_t *pos_in, const uint32_t *slot_ids_in,
+                                            const uint32_t *kvl_in, const uint32_t *seq_loops_opt,
+                                            uint32_t n_seqs, uint32_t seq_tok_len,
+                                            uint32_t loops, int32_t lora_id, bool is_draft_cache, bool need_all_logits,
+                                            uint32_t snap_off, uint32_t snap_count,
+                                            float *out_logits_opt, dory2_token_t *out_argmax_opt,
+                                            const d2_sh_sample_cfg_t *samp_cfgs_opt, float *out_probs_opt,
+                                            double *out_gpu_ms,
+                                            d2_fwd_phase_t phase, const float *h13_override_opt,
+                                            d2_dyn_route_hook_t *dyn_hook_opt) {
     const uint32_t M = n_seqs * seq_tok_len;
     if (M == 0u || M > b->max_m) return DORY2_ERR_INVALID_ARG;
     const uint32_t H = b->geom.hidden_size;
@@ -2289,6 +2298,37 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
     const uint32_t V = b->geom.vocab_size;
     const uint32_t n_rec_start = b->geom.n_input_layers;
     const uint32_t n_rec_end   = n_rec_start + b->geom.n_recurrent_layers;
+    const uint32_t cache_loops = is_draft_cache ? b->cfg.draft_loops : b->cfg.loops;
+
+    bool has_mixed_loops = false;
+    uint32_t row_stride = (uint32_t)dory2_align_up((size_t)M, 64u);
+    if (seq_loops_opt != NULL) {
+        for (uint32_t s = 0u; s < n_seqs; ++s) {
+            if (seq_loops_opt[s] < 1u || seq_loops_opt[s] > cache_loops) return DORY2_ERR_INVALID_ARG;
+            if (s > 0u && seq_loops_opt[s] > seq_loops_opt[s - 1u]) return DORY2_ERR_INVALID_ARG; /* must be descending */
+        }
+        loops = seq_loops_opt[0];
+        has_mixed_loops = (n_seqs > 1u && seq_loops_opt[0] != seq_loops_opt[n_seqs - 1u]);
+        if (has_mixed_loops) {
+            if (!b->host_loop_row_arr || !b->s_loop_row_ids) return DORY2_ERR_INTERNAL;
+            for (uint32_t t = 0u; t < loops; ++t) {
+                uint32_t *dst = b->host_loop_row_arr + (size_t)t * row_stride;
+                for (uint32_t s = 0u; s < n_seqs && seq_loops_opt[s] > t; ++s) {
+                    uint32_t r = dory2_mac_loop_row_idx(seq_loops_opt[s], t);
+                    for (uint32_t tk = 0u; tk < seq_tok_len; ++tk) dst[s * seq_tok_len + tk] = r;
+                }
+            }
+            {
+                uint32_t *dst = b->host_loop_row_arr + (size_t)loops * row_stride;
+                for (uint32_t s = 0u; s < n_seqs; ++s) {
+                    uint32_t r = dory2_mac_loop_row_idx(seq_loops_opt[s], seq_loops_opt[s]);
+                    for (uint32_t tk = 0u; tk < seq_tok_len; ++tk) dst[s * seq_tok_len + tk] = r;
+                }
+            }
+            (void)dory2_metal_buf_write(b->s_loop_row_ids, 0u, b->host_loop_row_arr,
+                                        (size_t)(loops + 1u) * row_stride * sizeof(uint32_t));
+        }
+    }
 
     dory2_kv_pool_t *kp = b->kv_pool;
     uint32_t max_kvl = 0u;
@@ -2379,23 +2419,30 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
     const d2_layer_weights_t *_prev_cond_lw = NULL;
     size_t _prev_cond_hoff = 0u;
 
-    #define FLUSH_COND_RES(RES_BUF) do { \
+    #define FLUSH_COND_RES(RES_BUF, CUR_M, USE_IDX, ROW_OFF) do { \
         if (_pending_cond_res && _prev_cond_lw) { \
-            d2_sh_norm_args_t _fga = { M, H, 0.0f, 1.0f }; \
-            dory2_metal_enc_set_pipe(enc, b->p_gated_res_add); \
+            const uint32_t _fm = (CUR_M); \
+            d2_sh_norm_args_t _fga = { _fm, H, 0.0f, 1.0f }; \
+            dory2_metal_enc_set_pipe(enc, (USE_IDX) ? b->p_gated_res_add_idx : b->p_gated_res_add); \
             dory2_metal_enc_set_buf(enc, 0, (RES_BUF), 0); \
             dory2_metal_enc_set_buf(enc, 1, b->s_y, 0); \
-            dory2_metal_enc_set_buf(enc, 2, _prev_cond_lw->cond.gate, _prev_cond_hoff); \
+            dory2_metal_enc_set_buf(enc, 2, _prev_cond_lw->cond.gate, (USE_IDX) ? 0u : _prev_cond_hoff); \
             dory2_metal_enc_set_bytes(enc, 3, &_fga, sizeof(_fga)); \
-            dory2_metal_enc_dispatch(enc, dory2_d3((H + 15u) / 16u, (M + 15u) / 16u, 1u), dory2_d3(16u, 16u, 1u)); \
+            if (USE_IDX) dory2_metal_enc_set_buf(enc, 4, b->s_loop_row_ids, (ROW_OFF)); \
+            dory2_metal_enc_dispatch(enc, dory2_d3((H + 15u) / 16u, (_fm + 15u) / 16u, 1u), dory2_d3(16u, 16u, 1u)); \
             _pending_cond_res = false; \
         } \
     } while (0)
 
-    #define RUN_LAYER(LI, LOOP_IDX, RES_BUF, IS_COND) do { \
+    #define RUN_LAYER(LI, LOOP_IDX, RES_BUF, IS_COND, CUR_M, CUR_NSEQS, CUR_MAX_KVL, UNIF_ROW, USE_IDX, ROW_OFF) do { \
         b->fitq_xc.valid = false; \
+        const uint32_t _M = (CUR_M); \
+        const uint32_t _n_seqs = (CUR_NSEQS); \
+        const uint32_t _max_kvl = (CUR_MAX_KVL); \
+        const bool _use_idx = (USE_IDX); \
+        const size_t _row_off = (ROW_OFF); \
         const d2_layer_weights_t *_lw = &b->layers[(LI)]; \
-        uint32_t _row = dory2_mac_loop_row_idx(loops, (LOOP_IDX)); \
+        uint32_t _row = (UNIF_ROW); \
         size_t _hoff = (size_t)_row * H * 4u; \
         size_t _roff = (size_t)_row * b->geom.loop_adapter_rank * 4u; \
         dory2_metal_buf_t *_y_base = b->s_y; \
@@ -2410,41 +2457,44 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
                            : true); \
         bool _can_entry_fwht = (b->fitq_use_fused && _w_first->is_fitq && _w_first->fitq_rot_in == 128u && \
                                 _w_first->fitq_sin_buf != NULL && (H % 128u) == 0u); \
-        uint32_t _entry_am = (M == 1u) ? b->fitq_gemv_act_mode \
-                           : (fitq_will_use_nax(b, _w_first, M, _first_n, H) ? b->fitq_gemm_act_mode : b->fitq_gemv_act_mode); \
+        uint32_t _entry_am = (_M == 1u) ? b->fitq_gemv_act_mode \
+                           : (fitq_will_use_nax(b, _w_first, _M, _first_n, H) ? b->fitq_gemm_act_mode : b->fitq_gemv_act_mode); \
         uint32_t _entry_bs = fitq_eff_a8_bs(b, H); \
         if (_entry_bs > 128u) _entry_bs = 128u; \
         if (IS_COND) { \
-            d2_sh_norm_args_t _na = { M, H, b->geom.rms_norm_eps, 1.0f }; \
-            if (_pending_cond_res && _prev_cond_lw && b->prefer_fused_m1 && b->p_res_rmsnorm_adaln) { \
+            d2_sh_norm_args_t _na = { _M, H, b->geom.rms_norm_eps, 1.0f }; \
+            dory2_metal_pipe_t *_p_res_ada = _use_idx ? b->p_res_rmsnorm_adaln_idx : b->p_res_rmsnorm_adaln; \
+            if (_pending_cond_res && _prev_cond_lw && b->prefer_fused_m1 && _p_res_ada) { \
                 /* Fused residual add + RMSNorm + AdaLN; write y_f32 to s_sp_out to avoid aliasing s_y. */ \
                 _y_base = b->s_sp_out; \
-                dory2_metal_enc_set_pipe(enc, b->p_res_rmsnorm_adaln); \
+                dory2_metal_enc_set_pipe(enc, _p_res_ada); \
                 dory2_metal_enc_set_buf(enc, 0, (RES_BUF), 0); \
                 dory2_metal_enc_set_buf(enc, 1, b->s_y, 0); \
-                dory2_metal_enc_set_buf(enc, 2, _prev_cond_lw->cond.gate, _prev_cond_hoff); \
+                dory2_metal_enc_set_buf(enc, 2, _prev_cond_lw->cond.gate, _use_idx ? 0u : _prev_cond_hoff); \
                 dory2_metal_enc_set_buf(enc, 3, _lw->norm_f32, 0); \
-                dory2_metal_enc_set_buf(enc, 4, _lw->cond.scale, _hoff); \
-                dory2_metal_enc_set_buf(enc, 5, _lw->cond.shift, _hoff); \
+                dory2_metal_enc_set_buf(enc, 4, _lw->cond.scale, _use_idx ? 0u : _hoff); \
+                dory2_metal_enc_set_buf(enc, 5, _lw->cond.shift, _use_idx ? 0u : _hoff); \
                 dory2_metal_enc_set_buf(enc, 6, _y_base, 0); \
                 dory2_metal_enc_set_buf(enc, 7, b->s_y_f16, 0); \
                 dory2_metal_enc_set_bytes(enc, 8, &_na, sizeof(_na)); \
-                dory2_metal_enc_dispatch(enc, dory2_d3(M, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
+                if (_use_idx) dory2_metal_enc_set_buf(enc, 9, b->s_loop_row_ids, _row_off); \
+                dory2_metal_enc_dispatch(enc, dory2_d3(_M, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
                 _pending_cond_res = false; \
             } else { \
-                dory2_metal_enc_set_pipe(enc, b->p_adaln); \
+                dory2_metal_enc_set_pipe(enc, _use_idx ? b->p_adaln_idx : b->p_adaln); \
                 dory2_metal_enc_set_buf(enc, 0, (RES_BUF), 0); \
                 dory2_metal_enc_set_buf(enc, 1, _lw->norm_f32, 0); \
-                dory2_metal_enc_set_buf(enc, 2, _lw->cond.scale, _hoff); \
-                dory2_metal_enc_set_buf(enc, 3, _lw->cond.shift, _hoff); \
+                dory2_metal_enc_set_buf(enc, 2, _lw->cond.scale, _use_idx ? 0u : _hoff); \
+                dory2_metal_enc_set_buf(enc, 3, _lw->cond.shift, _use_idx ? 0u : _hoff); \
                 dory2_metal_enc_set_buf(enc, 4, _y_base, 0); \
                 dory2_metal_enc_set_buf(enc, 5, b->s_y_f16, 0); \
                 dory2_metal_enc_set_bytes(enc, 6, &_na, sizeof(_na)); \
-                dory2_metal_enc_dispatch(enc, dory2_d3(M, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
+                if (_use_idx) dory2_metal_enc_set_buf(enc, 7, b->s_loop_row_ids, _row_off); \
+                dory2_metal_enc_dispatch(enc, dory2_d3(_M, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
             } \
             if (b->profile_ops) { (void)prof_switch(b, &cmd, &enc, &prof_cat, D2_PROF_LOOP_SEAM, prof_ms); } \
-            enc_linear(b, enc, &_lw->ad_down, lora_id, b->s_y_f16, b->s_ad_r, M, b->geom.loop_adapter_rank, H, false, false); \
-            if (b->prefer_fused_m1 && M == 1u && b->geom.loop_adapter_rank == 256u && \
+            enc_linear(b, enc, &_lw->ad_down, lora_id, b->s_y_f16, b->s_ad_r, _M, b->geom.loop_adapter_rank, H, false, false); \
+            if (!_use_idx && b->prefer_fused_m1 && _M == 1u && b->geom.loop_adapter_rank == 256u && \
                 !wview_has_lora(&_lw->ad_up, lora_id) && !wview_has_lora(&_lw->ad_down, lora_id) && \
                 _lw->ad_up.dtype == DORY2_TYPE_BF16 && _can_entry_fwht && b->p_fitq_loop_ad_up_bf16_fwht_m1) { \
                 D2FitqNormFwhtArgs _nfa = { 1u, H, 256u, _entry_am, 0.0f, 1.0f, _need_yf16 ? 1u : 0u, _entry_bs }; \
@@ -2467,7 +2517,7 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
                 b->fitq_xc.M = 1u; b->fitq_xc.K = H; b->fitq_xc.rot_in = 128u; \
                 b->fitq_xc.act_mode = _entry_am; b->fitq_xc.a8_bs = _entry_bs; \
             } else { \
-                dory2_metal_pipe_t *_pad = (b->prefer_fused_m1 && M == 1u && b->geom.loop_adapter_rank == 256u && \
+                dory2_metal_pipe_t *_pad = (!_use_idx && b->prefer_fused_m1 && _M == 1u && b->geom.loop_adapter_rank == 256u && \
                                             !wview_has_lora(&_lw->ad_up, lora_id) && !wview_has_lora(&_lw->ad_down, lora_id)) \
                                          ? ((_lw->ad_up.dtype == DORY2_TYPE_Q4_0) ? b->p_loop_ad_up_q4_m1 \
                                           : ((_lw->ad_up.dtype == DORY2_TYPE_Q8_0) ? b->p_loop_ad_up_q8_m1 \
@@ -2484,26 +2534,27 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
                     dory2_metal_enc_set_bytes(enc, 5, &_aup, sizeof(_aup)); \
                     dory2_metal_enc_dispatch(enc, dory2_d3((H + 15u) / 16u, 1u, 1u), dory2_d3(128u, 1u, 1u)); \
                 } else { \
-                    d2_sh_norm_args_t _ga = { M, b->geom.loop_adapter_rank, 0.0f, 1.0f }; \
-                    dory2_metal_enc_set_pipe(enc, b->p_mul_gate_f16); \
+                    d2_sh_norm_args_t _ga = { _M, b->geom.loop_adapter_rank, 0.0f, 1.0f }; \
+                    dory2_metal_enc_set_pipe(enc, _use_idx ? b->p_mul_gate_f16_idx : b->p_mul_gate_f16); \
                     dory2_metal_enc_set_buf(enc, 0, b->s_ad_r, 0); \
-                    dory2_metal_enc_set_buf(enc, 1, _lw->cond.adapter_gate, _roff); \
+                    dory2_metal_enc_set_buf(enc, 1, _lw->cond.adapter_gate, _use_idx ? 0u : _roff); \
                     dory2_metal_enc_set_buf(enc, 2, b->s_ad_r_f16, 0); \
                     dory2_metal_enc_set_bytes(enc, 3, &_ga, sizeof(_ga)); \
-                    dory2_metal_enc_dispatch(enc, dory2_d3((b->geom.loop_adapter_rank + 15u) / 16u, (M + 15u) / 16u, 1u), dory2_d3(16u, 16u, 1u)); \
-                    enc_linear(b, enc, &_lw->ad_up, lora_id, b->s_ad_r_f16, b->s_ad_out, M, H, b->geom.loop_adapter_rank, false, false); \
-                    d2_sh_act_args_t _aa = { M * H, 1.0f, 0u, 0u }; \
+                    if (_use_idx) dory2_metal_enc_set_buf(enc, 4, b->s_loop_row_ids, _row_off); \
+                    dory2_metal_enc_dispatch(enc, dory2_d3((b->geom.loop_adapter_rank + 15u) / 16u, (_M + 15u) / 16u, 1u), dory2_d3(16u, 16u, 1u)); \
+                    enc_linear(b, enc, &_lw->ad_up, lora_id, b->s_ad_r_f16, b->s_ad_out, _M, H, b->geom.loop_adapter_rank, false, false); \
+                    d2_sh_act_args_t _aa = { _M * H, 1.0f, 0u, 0u }; \
                     dory2_metal_enc_set_pipe(enc, b->p_add_f16); \
                     dory2_metal_enc_set_buf(enc, 0, _y_base, 0); \
                     dory2_metal_enc_set_buf(enc, 1, b->s_ad_out, 0); \
                     dory2_metal_enc_set_buf(enc, 2, b->s_y_f16, 0); \
                     dory2_metal_enc_set_bytes(enc, 3, &_aa, sizeof(_aa)); \
-                    dory2_metal_enc_dispatch(enc, dory2_d3((M * H + 255u) / 256u, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
+                    dory2_metal_enc_dispatch(enc, dory2_d3((_M * H + 255u) / 256u, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
                 } \
                 b->fitq_xc.valid = false; \
             } \
         } else if (_can_entry_fwht && b->p_fitq_rmsnorm_fwht) { \
-            D2FitqNormFwhtArgs _nfa = { M, H, 0u, _entry_am, b->geom.rms_norm_eps, 1.0f, _need_yf16 ? 1u : 0u, _entry_bs }; \
+            D2FitqNormFwhtArgs _nfa = { _M, H, 0u, _entry_am, b->geom.rms_norm_eps, 1.0f, _need_yf16 ? 1u : 0u, _entry_bs }; \
             dory2_metal_enc_set_pipe(enc, b->p_fitq_rmsnorm_fwht); \
             dory2_metal_enc_set_buf(enc, 0, (RES_BUF), 0); \
             dory2_metal_enc_set_buf(enc, 1, _lw->norm_f32, 0); \
@@ -2513,43 +2564,43 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
             dory2_metal_enc_set_buf(enc, 5, b->s_fitq_xscale, 0); \
             dory2_metal_enc_set_buf(enc, 6, b->s_fitq_xsuma, 0); \
             dory2_metal_enc_set_bytes(enc, 7, &_nfa, sizeof(_nfa)); \
-            dory2_metal_enc_dispatch(enc, dory2_d3(M, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
+            dory2_metal_enc_dispatch(enc, dory2_d3(_M, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
             b->fitq_xc.valid = true; \
             b->fitq_xc.src_buf = b->s_y_f16; b->fitq_xc.src_off = 0u; \
             b->fitq_xc.sin_buf = _w_first->fitq_sin_buf; b->fitq_xc.sin_off = _w_first->fitq_sin_off; \
             b->fitq_xc.dst_buf = b->s_fitq_x; b->fitq_xc.dst_scale = b->s_fitq_xscale; b->fitq_xc.dst_suma = b->s_fitq_xsuma; \
-            b->fitq_xc.M = M; b->fitq_xc.K = H; b->fitq_xc.rot_in = 128u; \
+            b->fitq_xc.M = _M; b->fitq_xc.K = H; b->fitq_xc.rot_in = 128u; \
             b->fitq_xc.act_mode = _entry_am; b->fitq_xc.a8_bs = _entry_bs; \
         } else { \
-            d2_sh_norm_args_t _na = { M, H, b->geom.rms_norm_eps, 1.0f }; \
+            d2_sh_norm_args_t _na = { _M, H, b->geom.rms_norm_eps, 1.0f }; \
             dory2_metal_enc_set_pipe(enc, b->p_rmsnorm_f16); \
             dory2_metal_enc_set_buf(enc, 0, (RES_BUF), 0); \
             dory2_metal_enc_set_buf(enc, 1, _lw->norm_f32, 0); \
             dory2_metal_enc_set_buf(enc, 2, b->s_y_f16, 0); \
             dory2_metal_enc_set_bytes(enc, 3, &_na, sizeof(_na)); \
-            dory2_metal_enc_dispatch(enc, dory2_d3(M, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
+            dory2_metal_enc_dispatch(enc, dory2_d3(_M, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
         } \
         if (_lw->kind == DORY2_LAYER_MLP) { \
             if (b->profile_ops) { (void)prof_switch(b, &cmd, &enc, &prof_cat, D2_PROF_MLP_UP, prof_ms); } \
             if (_lw->mlp_up.is_fitq && _lw->mlp_down.is_fitq && b->fitq_use_fused && \
                 !wview_has_lora(&_lw->mlp_up, lora_id) && !wview_has_lora(&_lw->mlp_down, lora_id) && \
                 _lw->mlp_up.fitq_rot_out == 128u && _lw->mlp_down.fitq_rot_in == 128u && (I % 128u) == 0u) { \
-                enc_fitq_linear_ex(b, enc, &_lw->mlp_up, lora_id, b->s_y_f16, 0u, b->s_mlp_h_f16, M, I, H, true, true, false, &_lw->mlp_down); \
+                enc_fitq_linear_ex(b, enc, &_lw->mlp_up, lora_id, b->s_y_f16, 0u, b->s_mlp_h_f16, _M, I, H, true, true, false, &_lw->mlp_down); \
                 if (!b->fitq_xc.valid || b->fitq_xc.src_buf != b->s_mlp_h_f16) b->fitq_xc.valid = false; \
             } else { \
-                enc_linear(b, enc, &_lw->mlp_up, lora_id, b->s_y_f16, b->s_mlp_h_f16, M, I, H, true, true); \
+                enc_linear(b, enc, &_lw->mlp_up, lora_id, b->s_y_f16, b->s_mlp_h_f16, _M, I, H, true, true); \
                 b->fitq_xc.valid = false; \
             } \
             if (b->profile_ops) { (void)prof_switch(b, &cmd, &enc, &prof_cat, D2_PROF_MLP_DOWN, prof_ms); } \
-            enc_linear(b, enc, &_lw->mlp_down, lora_id, b->s_mlp_h_f16, b->s_y, M, H, I, false, false); \
+            enc_linear(b, enc, &_lw->mlp_down, lora_id, b->s_mlp_h_f16, b->s_y, _M, H, I, false, false); \
             b->fitq_xc.valid = false; \
         } else if (_lw->kind == DORY2_LAYER_FULL_ATTN) { \
             if (b->profile_ops) { (void)prof_switch(b, &cmd, &enc, &prof_cat, D2_PROF_FA_KV, prof_ms); } \
-            dory2_kv_map_t _km = dory2_kv_map_layer_loop(&b->geom, (LI), (LOOP_IDX), loops, b->cfg.kv_mode); \
+            dory2_kv_map_t _km = dory2_kv_map_layer_loop(&b->geom, (LI), (LOOP_IDX), cache_loops, b->cfg.kv_mode); \
             dory2_kv_quant_t _kvq = dory2_kv_quant_for_layer_loop(&b->geom, (LI), (LOOP_IDX), b->cfg.kv_mode, b->cfg.kv_quant); \
             bool _tier_is_q4 = false; \
             int32_t _tier_slot = (!is_draft_cache && b->cfg.kv_mode == DORY2_KV_ASYM_LOOP) \
-                               ? map_asym_tier_slot(&b->geom, (LI), (LOOP_IDX), loops, &_tier_is_q4) : _km.kv_slot; \
+                               ? map_asym_tier_slot(&b->geom, (LI), (LOOP_IDX), cache_loops, &_tier_is_q4) : _km.kv_slot; \
             uint32_t _eff_kv_nslots = (!is_draft_cache && b->cfg.kv_mode == DORY2_KV_ASYM_LOOP) \
                                     ? (_tier_is_q4 ? b->q4_kv_n_slots : b->q8_kv_n_slots) : kv_nslots; \
             bool _is_asym_q4 = (!is_draft_cache && b->cfg.kv_mode == DORY2_KV_ASYM_LOOP && _tier_is_q4 && b->p_kv_store_asym && b->p_fa_dec_gqa3_sink); \
@@ -2565,7 +2616,7 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
             uint32_t _use_rot = (b->cfg.kv_rot && !b->kv_rot_offline) ? 1u : 0u; \
             uint32_t _n_sink = _is_asym_q4 ? b->cfg.asym_sink_tokens : 0u; \
             size_t _sink_slab = (size_t)b->q4_kv_n_slots * b->cfg.asym_sink_tokens * b->geom.n_kv_heads * b->geom.head_dim * 2u; \
-            if (b->prefer_fused_m1 && M == 1u && H <= 4096u && b->p_attn_qkv_q4_m1 && \
+            if (b->prefer_fused_m1 && _M == 1u && H <= 4096u && b->p_attn_qkv_q4_m1 && \
                 _lw->attn_q.dtype == DORY2_TYPE_Q4_0 && _lw->attn_k.dtype == DORY2_TYPE_Q4_0 && _lw->attn_v.dtype == DORY2_TYPE_Q4_0 && \
                 !wview_has_lora(&_lw->attn_q, lora_id) && !wview_has_lora(&_lw->attn_k, lora_id) && !wview_has_lora(&_lw->attn_v, lora_id)) { \
                 d2_sh_attn_qkv_args_t _qkv = { H, DORY2_CFG_ATTN_Q_SIZE, DORY2_CFG_ATTN_KV_SIZE, DORY2_CFG_ATTN_KV_SIZE }; \
@@ -2580,43 +2631,43 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
                 dory2_metal_enc_set_buf(enc, 6, b->s_v, 0); \
                 dory2_metal_enc_set_bytes(enc, 7, &_qkv, sizeof(_qkv)); \
                 dory2_metal_enc_dispatch(enc, dory2_d3(_tgs, 1u, 1u), dory2_d3(128u, 1u, 1u)); \
-            } else if (M == 1u && enc_fitq_proj4_m1(b, enc, lora_id, b->s_y_f16, H, \
+            } else if (_M == 1u && enc_fitq_proj4_m1(b, enc, lora_id, b->s_y_f16, H, \
                            &_lw->attn_q, b->s_q, DORY2_CFG_ATTN_Q_SIZE, \
                            &_lw->attn_k, b->s_k, DORY2_CFG_ATTN_KV_SIZE, \
                            &_lw->attn_v, b->s_v, DORY2_CFG_ATTN_KV_SIZE, NULL, NULL, 0u)) { \
                 /* Fused FITQ 3-proj + rot_out=128 in 1 dispatch */ \
-            } else if (M == 1u && enc_fitq_proj4_m1(b, enc, lora_id, b->s_y_f16, H, \
+            } else if (_M == 1u && enc_fitq_proj4_m1(b, enc, lora_id, b->s_y_f16, H, \
                            &_lw->attn_q, b->s_q, DORY2_CFG_ATTN_Q_SIZE, \
                            &_lw->attn_v, b->s_v, DORY2_CFG_ATTN_KV_SIZE, NULL, NULL, 0u, NULL, NULL, 0u)) { \
-                enc_linear(b, enc, &_lw->attn_k, lora_id, b->s_y_f16, b->s_k, M, DORY2_CFG_ATTN_KV_SIZE, H, false, false); \
-            } else if (M > 1u && b->fitq_use_fused && b->p_fitq_fwht_out4 && \
+                enc_linear(b, enc, &_lw->attn_k, lora_id, b->s_y_f16, b->s_k, _M, DORY2_CFG_ATTN_KV_SIZE, H, false, false); \
+            } else if (_M > 1u && b->fitq_use_fused && b->p_fitq_fwht_out4 && \
                        _lw->attn_q.is_fitq && _lw->attn_k.is_fitq && _lw->attn_v.is_fitq && \
                        !wview_has_lora(&_lw->attn_q, lora_id) && !wview_has_lora(&_lw->attn_k, lora_id) && !wview_has_lora(&_lw->attn_v, lora_id) && \
                        _lw->attn_q.fitq_rot_out == 128u && _lw->attn_k.fitq_rot_out == 128u && _lw->attn_v.fitq_rot_out == 128u && \
                        _lw->attn_q.fitq_sout_buf && _lw->attn_k.fitq_sout_buf && _lw->attn_v.fitq_sout_buf) { \
-                enc_fitq_linear_ex(b, enc, &_lw->attn_q, lora_id, b->s_y_f16, 0u, b->s_q, M, DORY2_CFG_ATTN_Q_SIZE, H, false, false, true, NULL); \
-                enc_fitq_linear_ex(b, enc, &_lw->attn_k, lora_id, b->s_y_f16, 0u, b->s_k, M, DORY2_CFG_ATTN_KV_SIZE, H, false, false, true, NULL); \
-                enc_fitq_linear_ex(b, enc, &_lw->attn_v, lora_id, b->s_y_f16, 0u, b->s_v, M, DORY2_CFG_ATTN_KV_SIZE, H, false, false, true, NULL); \
-                enc_fitq_fwht_out4(b, enc, M, &_lw->attn_q, b->s_q, DORY2_CFG_ATTN_Q_SIZE, \
+                enc_fitq_linear_ex(b, enc, &_lw->attn_q, lora_id, b->s_y_f16, 0u, b->s_q, _M, DORY2_CFG_ATTN_Q_SIZE, H, false, false, true, NULL); \
+                enc_fitq_linear_ex(b, enc, &_lw->attn_k, lora_id, b->s_y_f16, 0u, b->s_k, _M, DORY2_CFG_ATTN_KV_SIZE, H, false, false, true, NULL); \
+                enc_fitq_linear_ex(b, enc, &_lw->attn_v, lora_id, b->s_y_f16, 0u, b->s_v, _M, DORY2_CFG_ATTN_KV_SIZE, H, false, false, true, NULL); \
+                enc_fitq_fwht_out4(b, enc, _M, &_lw->attn_q, b->s_q, DORY2_CFG_ATTN_Q_SIZE, \
                                    &_lw->attn_k, b->s_k, DORY2_CFG_ATTN_KV_SIZE, \
                                    &_lw->attn_v, b->s_v, DORY2_CFG_ATTN_KV_SIZE, NULL, NULL, 0u); \
-            } else if (M > 1u && b->fitq_use_fused && b->p_fitq_fwht_out4 && \
+            } else if (_M > 1u && b->fitq_use_fused && b->p_fitq_fwht_out4 && \
                        _lw->attn_q.is_fitq && !_lw->attn_k.is_fitq && _lw->attn_v.is_fitq && \
                        !wview_has_lora(&_lw->attn_q, lora_id) && !wview_has_lora(&_lw->attn_v, lora_id) && \
                        _lw->attn_q.fitq_rot_out == 128u && _lw->attn_v.fitq_rot_out == 128u && \
                        _lw->attn_q.fitq_sout_buf && _lw->attn_v.fitq_sout_buf) { \
-                enc_fitq_linear_ex(b, enc, &_lw->attn_q, lora_id, b->s_y_f16, 0u, b->s_q, M, DORY2_CFG_ATTN_Q_SIZE, H, false, false, true, NULL); \
-                enc_fitq_linear_ex(b, enc, &_lw->attn_v, lora_id, b->s_y_f16, 0u, b->s_v, M, DORY2_CFG_ATTN_KV_SIZE, H, false, false, true, NULL); \
-                enc_fitq_fwht_out4(b, enc, M, &_lw->attn_q, b->s_q, DORY2_CFG_ATTN_Q_SIZE, \
+                enc_fitq_linear_ex(b, enc, &_lw->attn_q, lora_id, b->s_y_f16, 0u, b->s_q, _M, DORY2_CFG_ATTN_Q_SIZE, H, false, false, true, NULL); \
+                enc_fitq_linear_ex(b, enc, &_lw->attn_v, lora_id, b->s_y_f16, 0u, b->s_v, _M, DORY2_CFG_ATTN_KV_SIZE, H, false, false, true, NULL); \
+                enc_fitq_fwht_out4(b, enc, _M, &_lw->attn_q, b->s_q, DORY2_CFG_ATTN_Q_SIZE, \
                                    &_lw->attn_v, b->s_v, DORY2_CFG_ATTN_KV_SIZE, NULL, NULL, 0u, NULL, NULL, 0u); \
-                enc_linear(b, enc, &_lw->attn_k, lora_id, b->s_y_f16, b->s_k, M, DORY2_CFG_ATTN_KV_SIZE, H, false, false); \
+                enc_linear(b, enc, &_lw->attn_k, lora_id, b->s_y_f16, b->s_k, _M, DORY2_CFG_ATTN_KV_SIZE, H, false, false); \
             } else { \
-                enc_linear(b, enc, &_lw->attn_q, lora_id, b->s_y_f16, b->s_q, M, DORY2_CFG_ATTN_Q_SIZE, H, false, false); \
-                enc_linear(b, enc, &_lw->attn_k, lora_id, b->s_y_f16, b->s_k, M, DORY2_CFG_ATTN_KV_SIZE, H, false, false); \
-                enc_linear(b, enc, &_lw->attn_v, lora_id, b->s_y_f16, b->s_v, M, DORY2_CFG_ATTN_KV_SIZE, H, false, false); \
+                enc_linear(b, enc, &_lw->attn_q, lora_id, b->s_y_f16, b->s_q, _M, DORY2_CFG_ATTN_Q_SIZE, H, false, false); \
+                enc_linear(b, enc, &_lw->attn_k, lora_id, b->s_y_f16, b->s_k, _M, DORY2_CFG_ATTN_KV_SIZE, H, false, false); \
+                enc_linear(b, enc, &_lw->attn_v, lora_id, b->s_y_f16, b->s_v, _M, DORY2_CFG_ATTN_KV_SIZE, H, false, false); \
             } \
-            if (_is_asym_q4 && n_seqs > 1u) { \
-                for (uint32_t _si = 0u; _si < n_seqs; ++_si) { \
+            if (_is_asym_q4 && _n_seqs > 1u) { \
+                for (uint32_t _si = 0u; _si < _n_seqs; ++_si) { \
                     uint32_t _base = _si * seq_tok_len; \
                     size_t _so = (size_t)slot_ids_in[_si] * _sink_slab; \
                     d2_sh_kv_store_args_t _ksa = { \
@@ -2671,16 +2722,16 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
                     dory2_metal_enc_set_buf(enc, 15, b->v_sink_bf16, _so); \
                     dory2_metal_enc_dispatch(enc, dory2_d3(b->geom.n_kv_heads, seq_tok_len, 1u), dory2_d3(32u, 1u, 1u)); \
                 } \
-                d2_sh_act_args_t _ca = { M * H, 1.0f, 0u, 0u }; \
+                d2_sh_act_args_t _ca = { _M * H, 1.0f, 0u, 0u }; \
                 dory2_metal_enc_set_pipe(enc, b->p_cast_f16); \
                 dory2_metal_enc_set_buf(enc, 0, b->s_attn_o, 0); \
                 dory2_metal_enc_set_buf(enc, 1, b->s_attn_o_f16, 0); \
                 dory2_metal_enc_set_bytes(enc, 2, &_ca, sizeof(_ca)); \
-                dory2_metal_enc_dispatch(enc, dory2_d3((M * H + 255u) / 256u, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
+                dory2_metal_enc_dispatch(enc, dory2_d3((_M * H + 255u) / 256u, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
             } else { \
                 size_t _sink_off = _is_asym_q4 ? ((size_t)slot_ids_in[0] * _sink_slab) : 0u; \
                 d2_sh_kv_store_args_t _ksa = { \
-                    M, b->geom.n_attn_heads, b->geom.n_kv_heads, b->geom.head_dim, (uint32_t)_kvq, \
+                    _M, b->geom.n_attn_heads, b->geom.n_kv_heads, b->geom.head_dim, (uint32_t)_kvq, \
                     (uint32_t)_tier_slot, _eff_kv_nslots, b->cfg.block_tokens, 1u, \
                     0u, 0u, 0u, _use_rot, (_use_rot && b->kv_rot.signs) ? 1u : 0u, \
                     b->geom.rms_norm_eps, 0.0f, 0u, _n_sink, 0u, 0u \
@@ -2707,12 +2758,12 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
                     dory2_metal_enc_set_buf(enc, 17, b->k_sink_bf16, _sink_off); \
                     dory2_metal_enc_set_buf(enc, 18, b->v_sink_bf16, _sink_off); \
                 } \
-                dory2_metal_enc_dispatch(enc, dory2_d3(M, b->geom.n_attn_heads + 2u * b->geom.n_kv_heads, 1u), dory2_d3(32u, 1u, 1u)); \
-                bool _use_prefill_fa = (!is_draft_cache && n_seqs == 1u && M >= 16u && (b->p_fa_prefill_gqa3_nax_f16 || b->p_fa_prefill_gqa3)); \
+                dory2_metal_enc_dispatch(enc, dory2_d3(_M, b->geom.n_attn_heads + 2u * b->geom.n_kv_heads, 1u), dory2_d3(32u, 1u, 1u)); \
+                bool _use_prefill_fa = (!is_draft_cache && _n_seqs == 1u && _M >= 16u && (b->p_fa_prefill_gqa3_nax_f16 || b->p_fa_prefill_gqa3)); \
                 if (_use_prefill_fa) { \
                     bool _fa_nax_f16 = (b->prefer_fa_nax && b->p_fa_prefill_gqa3_nax_f16 != NULL); \
                     d2_sh_fa_args_t _faa = { \
-                        M, b->geom.n_attn_heads, b->geom.n_kv_heads, b->geom.head_dim, (uint32_t)_kvq, \
+                        _M, b->geom.n_attn_heads, b->geom.n_kv_heads, b->geom.head_dim, (uint32_t)_kvq, \
                         (uint32_t)_tier_slot, _eff_kv_nslots, b->cfg.block_tokens, 1u, 0u, 0u, \
                         _use_rot, (_use_rot && b->kv_rot.signs) ? 1u : 0u, \
                         DORY2_CFG_ATTN_SCALE, _n_sink, 0u \
@@ -2733,24 +2784,24 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
                     dory2_metal_enc_set_bytes(enc, 13, &_faa, sizeof(_faa)); \
                     dory2_metal_enc_set_buf(enc, 14, _is_asym_q4 ? b->k_sink_bf16 : b->dummy_buf, _sink_off); \
                     dory2_metal_enc_set_buf(enc, 15, _is_asym_q4 ? b->v_sink_bf16 : b->dummy_buf, _sink_off); \
-                    dory2_metal_enc_dispatch(enc, dory2_d3(b->geom.n_kv_heads, (M + 15u) / 16u, 1u), dory2_d3(_fa_nax_f16 ? 128u : 256u, 1u, 1u)); \
+                    dory2_metal_enc_dispatch(enc, dory2_d3(b->geom.n_kv_heads, (_M + 15u) / 16u, 1u), dory2_d3(_fa_nax_f16 ? 128u : 256u, 1u, 1u)); \
                     if (!_fa_nax_f16) { \
-                        d2_sh_act_args_t _ca = { M * H, 1.0f, 0u, 0u }; \
+                        d2_sh_act_args_t _ca = { _M * H, 1.0f, 0u, 0u }; \
                         dory2_metal_enc_set_pipe(enc, b->p_cast_f16); \
                         dory2_metal_enc_set_buf(enc, 0, b->s_attn_o, 0); \
                         dory2_metal_enc_set_buf(enc, 1, b->s_attn_o_f16, 0); \
                         dory2_metal_enc_set_bytes(enc, 2, &_ca, sizeof(_ca)); \
-                        dory2_metal_enc_dispatch(enc, dory2_d3((M * H + 255u) / 256u, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
+                        dory2_metal_enc_dispatch(enc, dory2_d3((_M * H + 255u) / 256u, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
                     } \
                 } else { \
-                    uint32_t _max_sp = (b->max_m * 8u) / M; \
+                    uint32_t _max_sp = (b->max_m * 8u) / _M; \
                     if (_max_sp > 32u) _max_sp = 32u; \
                     if (_max_sp < 1u) _max_sp = 1u; \
-                    uint32_t _nsp = (M == 1u) ? ((max_kvl >= 2048u) ? 32u : ((max_kvl >= 512u) ? 16u : ((max_kvl >= 128u) ? 8u : 1u))) \
-                                              : ((max_kvl >= 3072u) ? 8u : ((max_kvl >= 1024u) ? ((M <= 8u) ? 8u : 4u) : ((max_kvl >= 256u && M <= 8u) ? 4u : 1u))); \
+                    uint32_t _nsp = (_M == 1u) ? ((_max_kvl >= 2048u) ? 32u : ((_max_kvl >= 512u) ? 16u : ((_max_kvl >= 128u) ? 8u : 1u))) \
+                                               : ((_max_kvl >= 3072u) ? 8u : ((_max_kvl >= 1024u) ? ((_M <= 8u) ? 8u : 4u) : ((_max_kvl >= 256u && _M <= 8u) ? 4u : 1u))); \
                     if (_nsp > _max_sp) _nsp = _max_sp; \
                     d2_sh_fa_args_t _faa = { \
-                        M, b->geom.n_attn_heads, b->geom.n_kv_heads, b->geom.head_dim, (uint32_t)_kvq, \
+                        _M, b->geom.n_attn_heads, b->geom.n_kv_heads, b->geom.head_dim, (uint32_t)_kvq, \
                         (uint32_t)_tier_slot, _eff_kv_nslots, b->cfg.block_tokens, _nsp, 0u, 0u, \
                         _use_rot, (_use_rot && b->kv_rot.signs) ? 1u : 0u, \
                         DORY2_CFG_ATTN_SCALE, _n_sink, 0u \
@@ -2776,7 +2827,7 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
                         dory2_metal_enc_set_buf(enc, 14, b->k_sink_bf16, _sink_off); \
                         dory2_metal_enc_set_buf(enc, 15, b->v_sink_bf16, _sink_off); \
                     } \
-                    dory2_metal_enc_dispatch(enc, dory2_d3((_use_gqa3 || _is_asym_q4) ? b->geom.n_kv_heads : b->geom.n_attn_heads, M, _nsp), dory2_d3(32u, 1u, 1u)); \
+                    dory2_metal_enc_dispatch(enc, dory2_d3((_use_gqa3 || _is_asym_q4) ? b->geom.n_kv_heads : b->geom.n_attn_heads, _M, _nsp), dory2_d3(32u, 1u, 1u)); \
                     if (_nsp > 1u && b->p_fa_red_f16) { \
                         dory2_metal_enc_set_pipe(enc, b->p_fa_red_f16); \
                         dory2_metal_enc_set_buf(enc, 0, b->s_attn_o, 0); \
@@ -2784,7 +2835,7 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
                         dory2_metal_enc_set_buf(enc, 2, b->rot_signs_buf, 0); \
                         dory2_metal_enc_set_buf(enc, 3, b->s_attn_o_f16, 0); \
                         dory2_metal_enc_set_bytes(enc, 4, &_faa, sizeof(_faa)); \
-                        dory2_metal_enc_dispatch(enc, dory2_d3(b->geom.n_attn_heads, M, 1u), dory2_d3(32u, 1u, 1u)); \
+                        dory2_metal_enc_dispatch(enc, dory2_d3(b->geom.n_attn_heads, _M, 1u), dory2_d3(32u, 1u, 1u)); \
                     } else { \
                         if (_nsp > 1u) { \
                             dory2_metal_enc_set_pipe(enc, b->p_fa_red); \
@@ -2793,23 +2844,23 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
                             dory2_metal_enc_set_buf(enc, 2, b->rot_signs_buf, 0); \
                             dory2_metal_enc_set_buf(enc, 3, b->s_q, 0); \
                             dory2_metal_enc_set_bytes(enc, 4, &_faa, sizeof(_faa)); \
-                            dory2_metal_enc_dispatch(enc, dory2_d3(b->geom.n_attn_heads, M, 1u), dory2_d3(32u, 1u, 1u)); \
+                            dory2_metal_enc_dispatch(enc, dory2_d3(b->geom.n_attn_heads, _M, 1u), dory2_d3(32u, 1u, 1u)); \
                         } \
-                        d2_sh_act_args_t _ca = { M * H, 1.0f, 0u, 0u }; \
+                        d2_sh_act_args_t _ca = { _M * H, 1.0f, 0u, 0u }; \
                         dory2_metal_enc_set_pipe(enc, b->p_cast_f16); \
                         dory2_metal_enc_set_buf(enc, 0, (_nsp > 1u) ? b->s_q : b->s_attn_o, 0); \
                         dory2_metal_enc_set_buf(enc, 1, b->s_attn_o_f16, 0); \
                         dory2_metal_enc_set_bytes(enc, 2, &_ca, sizeof(_ca)); \
-                        dory2_metal_enc_dispatch(enc, dory2_d3((M * H + 255u) / 256u, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
+                        dory2_metal_enc_dispatch(enc, dory2_d3((_M * H + 255u) / 256u, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
                     } \
                 } \
             } \
             b->fitq_xc.valid = false; \
-            enc_linear(b, enc, &_lw->attn_o, lora_id, b->s_attn_o_f16, b->s_y, M, H, H, false, false); \
+            enc_linear(b, enc, &_lw->attn_o, lora_id, b->s_attn_o_f16, b->s_y, _M, H, H, false, false); \
         } else { \
             if (b->profile_ops) { (void)prof_switch(b, &cmd, &enc, &prof_cat, D2_PROF_GDP_PROJ, prof_ms); } \
-            int32_t _gs = map_gdp_slot(&b->geom, (LI), (LOOP_IDX), loops); \
-            if (b->prefer_fused_m1 && M == 1u && H <= 4096u && b->p_gdp_proj6_q4_m1 && \
+            int32_t _gs = map_gdp_slot(&b->geom, (LI), (LOOP_IDX), cache_loops); \
+            if (b->prefer_fused_m1 && _M == 1u && H <= 4096u && b->p_gdp_proj6_q4_m1 && \
                 _lw->z_proj.dtype == DORY2_TYPE_Q4_0 && _lw->v_proj.dtype == DORY2_TYPE_Q4_0 && \
                 _lw->k_proj.dtype == DORY2_TYPE_Q4_0 && _lw->q_proj.dtype == DORY2_TYPE_Q4_0 && \
                 _lw->b_proj.dtype == DORY2_TYPE_Q4_0 && _lw->a_proj.dtype == DORY2_TYPE_Q4_0 && \
@@ -2834,36 +2885,36 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
                 dory2_metal_enc_set_buf(enc, 12, b->s_gdp_a, 0); \
                 dory2_metal_enc_set_bytes(enc, 13, &_p6, sizeof(_p6)); \
                 dory2_metal_enc_dispatch(enc, dory2_d3(_tgs, 1u, 1u), dory2_d3(128u, 1u, 1u)); \
-            } else if (M == 1u && enc_fitq_proj4_m1(b, enc, lora_id, b->s_y_f16, H, \
+            } else if (_M == 1u && enc_fitq_proj4_m1(b, enc, lora_id, b->s_y_f16, H, \
                            &_lw->z_proj, b->s_gdp_z, 3072u, &_lw->v_proj, b->s_gdp_v, 9216u, \
                            &_lw->k_proj, b->s_gdp_k, 1536u, &_lw->q_proj, b->s_gdp_q,  512u)) { \
-                enc_linear(b, enc, &_lw->b_proj, lora_id, b->s_y_f16, b->s_gdp_b, M,  288u, H, false, false); \
-                enc_linear(b, enc, &_lw->a_proj, lora_id, b->s_y_f16, b->s_gdp_a, M,   96u, H, false, false); \
-            } else if (M > 1u && b->fitq_use_fused && b->p_fitq_fwht_out4 && \
+                enc_linear(b, enc, &_lw->b_proj, lora_id, b->s_y_f16, b->s_gdp_b, _M,  288u, H, false, false); \
+                enc_linear(b, enc, &_lw->a_proj, lora_id, b->s_y_f16, b->s_gdp_a, _M,   96u, H, false, false); \
+            } else if (_M > 1u && b->fitq_use_fused && b->p_fitq_fwht_out4 && \
                        _lw->z_proj.is_fitq && _lw->v_proj.is_fitq && _lw->k_proj.is_fitq && _lw->q_proj.is_fitq && \
                        !wview_has_lora(&_lw->z_proj, lora_id) && !wview_has_lora(&_lw->v_proj, lora_id) && !wview_has_lora(&_lw->k_proj, lora_id) && !wview_has_lora(&_lw->q_proj, lora_id) && \
                        _lw->z_proj.fitq_rot_out == 128u && _lw->v_proj.fitq_rot_out == 128u && \
                        _lw->k_proj.fitq_rot_out == 128u && _lw->q_proj.fitq_rot_out == 128u && \
                        _lw->z_proj.fitq_sout_buf && _lw->v_proj.fitq_sout_buf && \
                        _lw->k_proj.fitq_sout_buf && _lw->q_proj.fitq_sout_buf) { \
-                enc_fitq_linear_ex(b, enc, &_lw->z_proj, lora_id, b->s_y_f16, 0u, b->s_gdp_z, M, 3072u, H, false, false, true, NULL); \
-                enc_fitq_linear_ex(b, enc, &_lw->v_proj, lora_id, b->s_y_f16, 0u, b->s_gdp_v, M, 9216u, H, false, false, true, NULL); \
-                enc_fitq_linear_ex(b, enc, &_lw->k_proj, lora_id, b->s_y_f16, 0u, b->s_gdp_k, M, 1536u, H, false, false, true, NULL); \
-                enc_fitq_linear_ex(b, enc, &_lw->q_proj, lora_id, b->s_y_f16, 0u, b->s_gdp_q, M,  512u, H, false, false, true, NULL); \
-                enc_fitq_fwht_out4(b, enc, M, &_lw->z_proj, b->s_gdp_z, 3072u, &_lw->v_proj, b->s_gdp_v, 9216u, \
+                enc_fitq_linear_ex(b, enc, &_lw->z_proj, lora_id, b->s_y_f16, 0u, b->s_gdp_z, _M, 3072u, H, false, false, true, NULL); \
+                enc_fitq_linear_ex(b, enc, &_lw->v_proj, lora_id, b->s_y_f16, 0u, b->s_gdp_v, _M, 9216u, H, false, false, true, NULL); \
+                enc_fitq_linear_ex(b, enc, &_lw->k_proj, lora_id, b->s_y_f16, 0u, b->s_gdp_k, _M, 1536u, H, false, false, true, NULL); \
+                enc_fitq_linear_ex(b, enc, &_lw->q_proj, lora_id, b->s_y_f16, 0u, b->s_gdp_q, _M,  512u, H, false, false, true, NULL); \
+                enc_fitq_fwht_out4(b, enc, _M, &_lw->z_proj, b->s_gdp_z, 3072u, &_lw->v_proj, b->s_gdp_v, 9216u, \
                                    &_lw->k_proj, b->s_gdp_k, 1536u, &_lw->q_proj, b->s_gdp_q,  512u); \
-                enc_linear(b, enc, &_lw->b_proj, lora_id, b->s_y_f16, b->s_gdp_b, M,  288u, H, false, false); \
-                enc_linear(b, enc, &_lw->a_proj, lora_id, b->s_y_f16, b->s_gdp_a, M,   96u, H, false, false); \
+                enc_linear(b, enc, &_lw->b_proj, lora_id, b->s_y_f16, b->s_gdp_b, _M,  288u, H, false, false); \
+                enc_linear(b, enc, &_lw->a_proj, lora_id, b->s_y_f16, b->s_gdp_a, _M,   96u, H, false, false); \
             } else { \
-                enc_linear(b, enc, &_lw->z_proj, lora_id, b->s_y_f16, b->s_gdp_z, M, 3072u, H, false, false); \
-                enc_linear(b, enc, &_lw->v_proj, lora_id, b->s_y_f16, b->s_gdp_v, M, 9216u, H, false, false); \
-                enc_linear(b, enc, &_lw->k_proj, lora_id, b->s_y_f16, b->s_gdp_k, M, 1536u, H, false, false); \
-                enc_linear(b, enc, &_lw->q_proj, lora_id, b->s_y_f16, b->s_gdp_q, M,  512u, H, false, false); \
-                enc_linear(b, enc, &_lw->b_proj, lora_id, b->s_y_f16, b->s_gdp_b, M,  288u, H, false, false); \
-                enc_linear(b, enc, &_lw->a_proj, lora_id, b->s_y_f16, b->s_gdp_a, M,   96u, H, false, false); \
+                enc_linear(b, enc, &_lw->z_proj, lora_id, b->s_y_f16, b->s_gdp_z, _M, 3072u, H, false, false); \
+                enc_linear(b, enc, &_lw->v_proj, lora_id, b->s_y_f16, b->s_gdp_v, _M, 9216u, H, false, false); \
+                enc_linear(b, enc, &_lw->k_proj, lora_id, b->s_y_f16, b->s_gdp_k, _M, 1536u, H, false, false); \
+                enc_linear(b, enc, &_lw->q_proj, lora_id, b->s_y_f16, b->s_gdp_q, _M,  512u, H, false, false); \
+                enc_linear(b, enc, &_lw->b_proj, lora_id, b->s_y_f16, b->s_gdp_b, _M,  288u, H, false, false); \
+                enc_linear(b, enc, &_lw->a_proj, lora_id, b->s_y_f16, b->s_gdp_a, _M,   96u, H, false, false); \
             } \
             if (b->profile_ops) { (void)prof_switch(b, &cmd, &enc, &prof_cat, D2_PROF_GDP_REC, prof_ms); } \
-            d2_sh_gdp_batch_args_t _gba = { seq_tok_len, n_seqs, DORY2_CFG_GDP_CONV_DIM, 9216u, 1536u, 512u, \
+            d2_sh_gdp_batch_args_t _gba = { seq_tok_len, _n_seqs, DORY2_CFG_GDP_CONV_DIM, 9216u, 1536u, 512u, \
                                             (uint32_t)_gs, gdp_nslots, 1u, \
                                             DORY2_CFG_GDP_NUM_VALUE_HEADS, DORY2_CFG_GDP_NUM_KEY_HEADS, \
                                             DORY2_CFG_GDP_NUM_HOUSEHOLDER, b->cfg.gdp_state_bf16 ? 1u : 0u, \
@@ -2881,9 +2932,9 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
             dory2_metal_enc_set_buf(enc, 7, b->all_ones_mask, 0); \
             dory2_metal_enc_set_bytes(enc, 8, &_gba, sizeof(_gba)); \
             dory2_metal_enc_set_buf(enc, 9, conv_snap_buf, 0); \
-            dory2_metal_enc_dispatch(enc, dory2_d3((DORY2_CFG_GDP_CONV_DIM + 255u) / 256u, n_seqs, 1u), dory2_d3(256u, 1u, 1u)); \
+            dory2_metal_enc_dispatch(enc, dory2_d3((DORY2_CFG_GDP_CONV_DIM + 255u) / 256u, _n_seqs, 1u), dory2_d3(256u, 1u, 1u)); \
             if (b->prefer_gdp_wy && b->p_gdp_wy_prep && b->p_gdp_wy_scan && b->s_gdp_wy && \
-                n_seqs == 1u && seq_tok_len >= 64u && snap_count == 0u && !b->cfg.gdp_state_bf16) { \
+                _n_seqs == 1u && seq_tok_len >= 64u && snap_count == 0u && !b->cfg.gdp_state_bf16) { \
                 /* Chunked parallel M=3 WY/UT prefill (13.55 MiB SLC-resident workspace). \
                  * NOTE: update_state=1u on EVERY slab so S[32,64] carries across tok_off slabs! */ \
                 for (uint32_t _toff = 0u; _toff < seq_tok_len; _toff += 128u) { \
@@ -2931,16 +2982,16 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
                 dory2_metal_enc_set_buf(enc, 8, b->all_ones_mask, 0); \
                 dory2_metal_enc_set_bytes(enc, 9, &_gba, sizeof(_gba)); \
                 dory2_metal_enc_set_buf(enc, 10, ssm_snap_buf, 0); \
-                dory2_metal_enc_dispatch(enc, dory2_d3(_g_x, n_seqs, 1u), dory2_d3(_tg_x, 1u, 1u)); \
+                dory2_metal_enc_dispatch(enc, dory2_d3(_g_x, _n_seqs, 1u), dory2_d3(_tg_x, 1u, 1u)); \
             } \
             if (b->fitq_use_fused && b->p_fitq_gn_silu_fwht && \
                 _lw->out_proj.is_fitq && _lw->out_proj.fitq_rot_in == 128u && \
                 _lw->out_proj.fitq_sin_buf != NULL && !wview_has_lora(&_lw->out_proj, lora_id)) { \
-                uint32_t _out_am = (M == 1u) ? b->fitq_gemv_act_mode \
-                                 : (fitq_will_use_nax(b, &_lw->out_proj, M, H, H) ? b->fitq_gemm_act_mode : b->fitq_gemv_act_mode); \
+                uint32_t _out_am = (_M == 1u) ? b->fitq_gemv_act_mode \
+                                 : (fitq_will_use_nax(b, &_lw->out_proj, _M, H, H) ? b->fitq_gemm_act_mode : b->fitq_gemv_act_mode); \
                 uint32_t _out_bs = fitq_eff_a8_bs(b, H); \
                 if (_out_bs > 128u) _out_bs = 128u; \
-                D2FitqNormFwhtArgs _gnfa = { M, DORY2_CFG_GDP_VALUE_DIM, DORY2_CFG_GDP_GROUP_NORM_SIZE, _out_am, b->geom.rms_norm_eps, 1.0f, 0u, _out_bs }; \
+                D2FitqNormFwhtArgs _gnfa = { _M, DORY2_CFG_GDP_VALUE_DIM, DORY2_CFG_GDP_GROUP_NORM_SIZE, _out_am, b->geom.rms_norm_eps, 1.0f, 0u, _out_bs }; \
                 dory2_metal_enc_set_pipe(enc, b->p_fitq_gn_silu_fwht); \
                 dory2_metal_enc_set_buf(enc, 0, b->s_gdp_o, 0); \
                 dory2_metal_enc_set_buf(enc, 1, b->s_gdp_z, 0); \
@@ -2950,54 +3001,56 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
                 dory2_metal_enc_set_buf(enc, 5, b->s_fitq_xscale, 0); \
                 dory2_metal_enc_set_buf(enc, 6, b->s_fitq_xsuma, 0); \
                 dory2_metal_enc_set_bytes(enc, 7, &_gnfa, sizeof(_gnfa)); \
-                dory2_metal_enc_dispatch(enc, dory2_d3(M, DORY2_CFG_GDP_VALUE_DIM / 384u, 1u), dory2_d3(96u, 1u, 1u)); \
+                dory2_metal_enc_dispatch(enc, dory2_d3(_M, DORY2_CFG_GDP_VALUE_DIM / 384u, 1u), dory2_d3(96u, 1u, 1u)); \
                 b->fitq_xc.valid = true; \
                 b->fitq_xc.src_buf = b->s_gdp_o_f16; b->fitq_xc.src_off = 0u; \
                 b->fitq_xc.sin_buf = _lw->out_proj.fitq_sin_buf; b->fitq_xc.sin_off = _lw->out_proj.fitq_sin_off; \
                 b->fitq_xc.dst_buf = b->s_fitq_x; b->fitq_xc.dst_scale = b->s_fitq_xscale; b->fitq_xc.dst_suma = b->s_fitq_xsuma; \
-                b->fitq_xc.M = M; b->fitq_xc.K = H; b->fitq_xc.rot_in = 128u; \
+                b->fitq_xc.M = _M; b->fitq_xc.K = H; b->fitq_xc.rot_in = 128u; \
                 b->fitq_xc.act_mode = _out_am; b->fitq_xc.a8_bs = _out_bs; \
             } else { \
-                d2_sh_gn_args_t _gna = { M, DORY2_CFG_GDP_VALUE_DIM, DORY2_CFG_GDP_GROUP_NORM_SIZE, b->geom.rms_norm_eps }; \
+                d2_sh_gn_args_t _gna = { _M, DORY2_CFG_GDP_VALUE_DIM, DORY2_CFG_GDP_GROUP_NORM_SIZE, b->geom.rms_norm_eps }; \
                 dory2_metal_enc_set_pipe(enc, b->p_gn_silu); \
                 dory2_metal_enc_set_buf(enc, 0, b->s_gdp_o, 0); \
                 dory2_metal_enc_set_buf(enc, 1, b->s_gdp_z, 0); \
                 dory2_metal_enc_set_buf(enc, 2, _lw->gdp_norm_f32, 0); \
                 dory2_metal_enc_set_buf(enc, 3, b->s_gdp_o_f16, 0); \
                 dory2_metal_enc_set_bytes(enc, 4, &_gna, sizeof(_gna)); \
-                dory2_metal_enc_dispatch(enc, dory2_d3(M, DORY2_CFG_GDP_NUM_KEY_HEADS, 1u), dory2_d3(128u, 1u, 1u)); \
+                dory2_metal_enc_dispatch(enc, dory2_d3(_M, DORY2_CFG_GDP_NUM_KEY_HEADS, 1u), dory2_d3(128u, 1u, 1u)); \
                 b->fitq_xc.valid = false; \
             } \
-            enc_linear(b, enc, &_lw->out_proj, lora_id, b->s_gdp_o_f16, b->s_y, M, H, H, false, false); \
+            enc_linear(b, enc, &_lw->out_proj, lora_id, b->s_gdp_o_f16, b->s_y, _M, H, H, false, false); \
             b->fitq_xc.valid = false; \
         } \
         if (IS_COND) { \
-            if (b->prefer_fused_m1 && b->p_res_rmsnorm_adaln) { \
+            dory2_metal_pipe_t *_p_res_next = _use_idx ? b->p_res_rmsnorm_adaln_idx : b->p_res_rmsnorm_adaln; \
+            if (b->prefer_fused_m1 && _p_res_next) { \
                 _pending_cond_res = true; \
                 _prev_cond_lw = _lw; \
                 _prev_cond_hoff = _hoff; \
             } else { \
-                d2_sh_norm_args_t _ga = { M, H, 0.0f, 1.0f }; \
-                dory2_metal_enc_set_pipe(enc, b->p_gated_res_add); \
+                d2_sh_norm_args_t _ga = { _M, H, 0.0f, 1.0f }; \
+                dory2_metal_enc_set_pipe(enc, _use_idx ? b->p_gated_res_add_idx : b->p_gated_res_add); \
                 dory2_metal_enc_set_buf(enc, 0, (RES_BUF), 0); \
                 dory2_metal_enc_set_buf(enc, 1, b->s_y, 0); \
-                dory2_metal_enc_set_buf(enc, 2, _lw->cond.gate, _hoff); \
+                dory2_metal_enc_set_buf(enc, 2, _lw->cond.gate, _use_idx ? 0u : _hoff); \
                 dory2_metal_enc_set_bytes(enc, 3, &_ga, sizeof(_ga)); \
-                dory2_metal_enc_dispatch(enc, dory2_d3((H + 15u) / 16u, (M + 15u) / 16u, 1u), dory2_d3(16u, 16u, 1u)); \
+                if (_use_idx) dory2_metal_enc_set_buf(enc, 4, b->s_loop_row_ids, _row_off); \
+                dory2_metal_enc_dispatch(enc, dory2_d3((H + 15u) / 16u, (_M + 15u) / 16u, 1u), dory2_d3(16u, 16u, 1u)); \
             } \
             b->fitq_xc.valid = false; \
         } else { \
-            d2_sh_act_args_t _aa = { M * H, 1.0f, 0u, 0u }; \
+            d2_sh_act_args_t _aa = { _M * H, 1.0f, 0u, 0u }; \
             dory2_metal_enc_set_pipe(enc, b->p_add_f32); \
             dory2_metal_enc_set_buf(enc, 0, (RES_BUF), 0); \
             dory2_metal_enc_set_buf(enc, 1, b->s_y, 0); \
             dory2_metal_enc_set_bytes(enc, 2, &_aa, sizeof(_aa)); \
-            dory2_metal_enc_dispatch(enc, dory2_d3((M * H + 255u) / 256u, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
+            dory2_metal_enc_dispatch(enc, dory2_d3((_M * H + 255u) / 256u, 1u, 1u), dory2_d3(256u, 1u, 1u)); \
         } \
     } while (0)
 
     if (phase != D2_PHASE_CORE_CODA_FROM_H13) {
-        for (uint32_t li = 0u; li < n_rec_start; ++li) RUN_LAYER(li, 0u, b->s_h_in, false);
+        for (uint32_t li = 0u; li < n_rec_start; ++li) RUN_LAYER(li, 0u, b->s_h_in, false, M, n_seqs, max_kvl, 0u, false, 0u);
         if (phase == D2_PHASE_PRELUDE_ONLY) {
             goto end_forward;
         }
@@ -3041,62 +3094,83 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
         dory2_metal_enc_dispatch(enc, dory2_d3((M * H + 255u) / 256u, 1u, 1u), dory2_d3(256u, 1u, 1u));
     }
 
+    uint32_t loopcd_m = M;
     for (uint32_t t = 0u; t < loops; ++t) {
         if (b->profile_ops) (void)prof_switch(b, &cmd, &enc, &prof_cat, D2_PROF_LOOP_SEAM, prof_ms);
-        uint32_t row = dory2_mac_loop_row_idx(loops, t);
+        uint32_t n_seqs_t = n_seqs;
+        if (has_mixed_loops) {
+            n_seqs_t = 0u;
+            while (n_seqs_t < n_seqs && seq_loops_opt[n_seqs_t] > t) n_seqs_t++;
+            if (n_seqs_t == 0u) break;
+        }
+        uint32_t M_t = n_seqs_t * seq_tok_len;
+        if (t == 1u) loopcd_m = M_t;
+        uint32_t max_kvl_t = max_kvl;
+        if (n_seqs_t < n_seqs) {
+            max_kvl_t = 0u;
+            for (uint32_t idx = 0u; idx < M_t; ++idx) {
+                if (kvl_in[idx] > max_kvl_t) max_kvl_t = kvl_in[idx];
+            }
+        }
+        bool t_idx = has_mixed_loops && (seq_loops_opt[0] != seq_loops_opt[n_seqs_t - 1u]);
+        uint32_t row = dory2_mac_loop_row_idx(has_mixed_loops ? seq_loops_opt[0] : loops, t);
         size_t soff = (size_t)row * H * 4u;
-        d2_sh_seam_args_t sa = { M, H, (t > 0u) ? 1u : 0u, b->geom.rms_norm_eps };
-        dory2_metal_enc_set_pipe(enc, b->p_seam);
+        size_t t_row_off = (size_t)t * row_stride * sizeof(uint32_t);
+        d2_sh_seam_args_t sa = { M_t, H, (t > 0u) ? 1u : 0u, b->geom.rms_norm_eps };
+        bool seam_idx = (t > 0u && t_idx);
+        dory2_metal_enc_set_pipe(enc, seam_idx ? b->p_seam_idx : b->p_seam);
         dory2_metal_enc_set_buf(enc, 0, b->s_state, 0);
         dory2_metal_enc_set_buf(enc, 1, b->s_h_in, 0);
         dory2_metal_enc_set_buf(enc, 2, b->seam_entry_norm_f32, 0);
-        dory2_metal_enc_set_buf(enc, 3, b->seam_entry_scale, soff);
-        dory2_metal_enc_set_buf(enc, 4, b->seam_entry_shift, soff);
-        dory2_metal_enc_set_buf(enc, 5, b->seam_input_mix, soff);
+        dory2_metal_enc_set_buf(enc, 3, b->seam_entry_scale, seam_idx ? 0u : soff);
+        dory2_metal_enc_set_buf(enc, 4, b->seam_entry_shift, seam_idx ? 0u : soff);
+        dory2_metal_enc_set_buf(enc, 5, b->seam_input_mix, seam_idx ? 0u : soff);
         dory2_metal_enc_set_buf(enc, 6, b->s_loop_in, 0);
         dory2_metal_enc_set_buf(enc, 7, b->s_x, 0);
         dory2_metal_enc_set_bytes(enc, 8, &sa, sizeof(sa));
-        dory2_metal_enc_dispatch(enc, dory2_d3(M, 1u, 1u), dory2_d3(256u, 1u, 1u));
+        if (seam_idx) dory2_metal_enc_set_buf(enc, 9, b->s_loop_row_ids, t_row_off);
+        dory2_metal_enc_dispatch(enc, dory2_d3(M_t, 1u, 1u), dory2_d3(256u, 1u, 1u));
 
-        for (uint32_t li = n_rec_start; li < n_rec_end; ++li) RUN_LAYER(li, t, b->s_x, true);
-        FLUSH_COND_RES(b->s_x);
+        for (uint32_t li = n_rec_start; li < n_rec_end; ++li) RUN_LAYER(li, t, b->s_x, true, M_t, n_seqs_t, max_kvl_t, row, t_idx, t_row_off);
+        FLUSH_COND_RES(b->s_x, M_t, t_idx, t_row_off);
 
         if (b->profile_ops) (void)prof_switch(b, &cmd, &enc, &prof_cat, D2_PROF_LOOP_SEAM, prof_ms);
-        d2_sh_act_args_t ca = { M * H, 1.0f, 0u, 0u };
+        d2_sh_act_args_t ca = { M_t * H, 1.0f, 0u, 0u };
         dory2_metal_enc_set_pipe(enc, b->p_cast_f16);
         dory2_metal_enc_set_buf(enc, 0, b->s_loop_in, 0);
         dory2_metal_enc_set_buf(enc, 1, b->s_y_f16, 0);
         dory2_metal_enc_set_bytes(enc, 2, &ca, sizeof(ca));
-        dory2_metal_enc_dispatch(enc, dory2_d3((M * H + 255u) / 256u, 1u, 1u), dory2_d3(256u, 1u, 1u));
+        dory2_metal_enc_dispatch(enc, dory2_d3((M_t * H + 255u) / 256u, 1u, 1u), dory2_d3(256u, 1u, 1u));
         b->fitq_xc.valid = false;
-        enc_linear(b, enc, &b->state_proj, lora_id, b->s_y_f16, b->s_sp_out, M, H, H, false, false);
-        d2_sh_norm_args_t ua = { M, H, 0.0f, 1.0f };
-        dory2_metal_enc_set_pipe(enc, b->p_state_upd_bias);
+        enc_linear(b, enc, &b->state_proj, lora_id, b->s_y_f16, b->s_sp_out, M_t, H, H, false, false);
+        d2_sh_norm_args_t ua = { M_t, H, 0.0f, 1.0f };
+        dory2_metal_enc_set_pipe(enc, t_idx ? b->p_state_upd_bias_idx : b->p_state_upd_bias);
         dory2_metal_enc_set_buf(enc, 0, b->s_state, 0);
         dory2_metal_enc_set_buf(enc, 1, b->s_x, 0);
         dory2_metal_enc_set_buf(enc, 2, b->s_sp_out, 0);
         dory2_metal_enc_set_buf(enc, 3, b->state_proj_bias, 0);
         dory2_metal_enc_set_buf(enc, 4, b->state_base_alpha, 0);
-        dory2_metal_enc_set_buf(enc, 5, b->seam_exit_gate, soff);
+        dory2_metal_enc_set_buf(enc, 5, b->seam_exit_gate, t_idx ? 0u : soff);
         dory2_metal_enc_set_buf(enc, 6, b->all_ones_mask, 0);
         dory2_metal_enc_set_bytes(enc, 7, &ua, sizeof(ua));
-        dory2_metal_enc_dispatch(enc, dory2_d3((H + 15u) / 16u, (M + 15u) / 16u, 1u), dory2_d3(16u, 16u, 1u));
+        if (t_idx) dory2_metal_enc_set_buf(enc, 8, b->s_loop_row_ids, t_row_off);
+        dory2_metal_enc_dispatch(enc, dory2_d3((H + 15u) / 16u, (M_t + 15u) / 16u, 1u), dory2_d3(16u, 16u, 1u));
         if (b->cfg.loopcd_enabled && loops > 1u && t == 0u && b->s_loopcd_early) {
-            d2_sh_gdp_ckpt_args_t lca = { M * H, 0u, 0u, 0u };
+            d2_sh_gdp_ckpt_args_t lca = { M_t * H, 0u, 0u, 0u };
             dory2_metal_enc_set_pipe(enc, b->p_gdp_copy);
             dory2_metal_enc_set_buf(enc, 0, b->s_state, 0);
             dory2_metal_enc_set_buf(enc, 1, b->s_loopcd_early, 0);
             dory2_metal_enc_set_bytes(enc, 2, &lca, sizeof(lca));
-            dory2_metal_enc_dispatch(enc, dory2_d3((M * H + 255u) / 256u, 1u, 1u), dory2_d3(256u, 1u, 1u));
+            dory2_metal_enc_dispatch(enc, dory2_d3((M_t * H + 255u) / 256u, 1u, 1u), dory2_d3(256u, 1u, 1u));
         }
     }
 
-    if (b->cfg.loopcd_enabled && loops > 1u && b->s_loopcd_early) {
+    if (b->cfg.loopcd_enabled && loops > 1u && b->s_loopcd_early && loopcd_m > 0u) {
         dory2_metal_enc_end(enc);
         st = dory2_metal_cmd_commit(cmd, true);
         dory2_metal_cmd_release(cmd);
         if (st != DORY2_OK) return st;
-        size_t nh = (size_t)M * H;
+        size_t nh = (size_t)loopcd_m * H;
         if (nh > b->loopcd_buf_cap) {
             float *e = (float *)realloc(b->loopcd_h_early, nh * 4u);
             float *f = (float *)realloc(b->loopcd_h_final, nh * 4u);
@@ -3114,8 +3188,15 @@ static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_to
         if (st != DORY2_OK) { dory2_metal_cmd_release(cmd); return st; }
     }
 
-    for (uint32_t li = n_rec_end; li < b->geom.n_layers; ++li) RUN_LAYER(li, loops, b->s_state, true);
-    FLUSH_COND_RES(b->s_state);
+    {
+        bool coda_idx = has_mixed_loops;
+        uint32_t coda_row = dory2_mac_loop_row_idx(loops, loops);
+        size_t coda_row_off = (size_t)loops * row_stride * sizeof(uint32_t);
+        for (uint32_t li = n_rec_end; li < b->geom.n_layers; ++li) {
+            RUN_LAYER(li, loops, b->s_state, true, M, n_seqs, max_kvl, coda_row, coda_idx, coda_row_off);
+        }
+        FLUSH_COND_RES(b->s_state, M, coda_idx, coda_row_off);
+    }
     #undef RUN_LAYER
     #undef FLUSH_COND_RES
 
@@ -3411,8 +3492,17 @@ end_forward:
 
     /* Honest G5 GPU telemetry */
     if (gpu_ms > 0.0) {
-        double flops = 2.0 * active_params_for_loops(loops) * (double)M;
-        uint64_t rw = b->weight_bytes + (uint64_t)M * dory2_kv_bytes_per_token(&b->geom, loops, b->cfg.kv_mode, b->cfg.kv_quant);
+        double flops = 0.0;
+        uint64_t rw = b->weight_bytes;
+        if (seq_loops_opt != NULL) {
+            for (uint32_t s = 0u; s < n_seqs; ++s) {
+                flops += 2.0 * active_params_for_loops(seq_loops_opt[s]) * (double)seq_tok_len;
+                rw += (uint64_t)seq_tok_len * dory2_kv_bytes_per_token(&b->geom, seq_loops_opt[s], b->cfg.kv_mode, b->cfg.kv_quant);
+            }
+        } else {
+            flops = 2.0 * active_params_for_loops(loops) * (double)M;
+            rw += (uint64_t)M * dory2_kv_bytes_per_token(&b->geom, loops, b->cfg.kv_mode, b->cfg.kv_quant);
+        }
         dory2_metrics_record_gpu_step(b->metrics, gpu_ms * 1e-3, rw, flops);
     }
 
@@ -3438,6 +3528,38 @@ end_forward:
     return st;
 }
 
+static dory2_status_t run_forward_exec_ex(dory2_mac_backend_t *b, const dory2_token_t *toks,
+                                          const int32_t *pos_in, const uint32_t *slot_ids_in,
+                                          const uint32_t *kvl_in, uint32_t n_seqs, uint32_t seq_tok_len,
+                                          uint32_t loops, int32_t lora_id, bool is_draft_cache, bool need_all_logits,
+                                          uint32_t snap_off, uint32_t snap_count,
+                                          float *out_logits_opt, dory2_token_t *out_argmax_opt,
+                                          const d2_sh_sample_cfg_t *samp_cfgs_opt, float *out_probs_opt,
+                                          double *out_gpu_ms,
+                                          d2_fwd_phase_t phase, const float *h13_override_opt,
+                                          d2_dyn_route_hook_t *dyn_hook_opt) {
+    return run_forward_exec_core(b, toks, pos_in, slot_ids_in, kvl_in, NULL, n_seqs, seq_tok_len,
+                                 loops, lora_id, is_draft_cache, need_all_logits, snap_off, snap_count,
+                                 out_logits_opt, out_argmax_opt, samp_cfgs_opt, out_probs_opt,
+                                 out_gpu_ms, phase, h13_override_opt, dyn_hook_opt);
+}
+
+static dory2_status_t run_forward_exec_mixed(dory2_mac_backend_t *b, const dory2_token_t *toks,
+                                             const int32_t *pos_in, const uint32_t *slot_ids_in,
+                                             const uint32_t *kvl_in, const uint32_t *seq_loops_desc,
+                                             uint32_t n_seqs, uint32_t seq_tok_len,
+                                             int32_t lora_id, bool is_draft_cache, bool need_all_logits,
+                                             uint32_t snap_off, uint32_t snap_count,
+                                             float *out_logits_opt, dory2_token_t *out_argmax_opt,
+                                             const d2_sh_sample_cfg_t *samp_cfgs_opt, float *out_probs_opt,
+                                             double *out_gpu_ms) {
+    uint32_t max_l = (seq_loops_desc && n_seqs > 0u) ? seq_loops_desc[0] : b->cfg.loops;
+    return run_forward_exec_core(b, toks, pos_in, slot_ids_in, kvl_in, seq_loops_desc, n_seqs, seq_tok_len,
+                                 max_l, lora_id, is_draft_cache, need_all_logits, snap_off, snap_count,
+                                 out_logits_opt, out_argmax_opt, samp_cfgs_opt, out_probs_opt,
+                                 out_gpu_ms, D2_PHASE_FULL, NULL, NULL);
+}
+
 static dory2_status_t run_forward_exec(dory2_mac_backend_t *b, const dory2_token_t *toks,
                                        const int32_t *pos_in, const uint32_t *slot_ids_in,
                                        const uint32_t *kvl_in, uint32_t n_seqs, uint32_t seq_tok_len,
@@ -3446,10 +3568,10 @@ static dory2_status_t run_forward_exec(dory2_mac_backend_t *b, const dory2_token
                                        float *out_logits_opt, dory2_token_t *out_argmax_opt,
                                        const d2_sh_sample_cfg_t *samp_cfgs_opt, float *out_probs_opt,
                                        double *out_gpu_ms) {
-    return run_forward_exec_ex(b, toks, pos_in, slot_ids_in, kvl_in, n_seqs, seq_tok_len,
-                               loops, lora_id, is_draft_cache, need_all_logits, snap_off, snap_count,
-                               out_logits_opt, out_argmax_opt, samp_cfgs_opt, out_probs_opt,
-                               out_gpu_ms, D2_PHASE_FULL, NULL, NULL);
+    return run_forward_exec_core(b, toks, pos_in, slot_ids_in, kvl_in, NULL, n_seqs, seq_tok_len,
+                                 loops, lora_id, is_draft_cache, need_all_logits, snap_off, snap_count,
+                                 out_logits_opt, out_argmax_opt, samp_cfgs_opt, out_probs_opt,
+                                 out_gpu_ms, D2_PHASE_FULL, NULL, NULL);
 }
 
 static dory2_status_t run_forward_chunk_snap(dory2_mac_backend_t *b, const dory2_token_t *toks,
@@ -3689,6 +3811,7 @@ static void free_owned_gpu_bufs(dory2_mac_backend_t *b) {
     b->gdp_ssm = b->gdp_conv = b->gdp_ssm_snap = b->gdp_conv_snap = b->s_gdp_wy = NULL;
     b->draft_gdp_ssm = b->draft_gdp_conv = b->draft_gdp_ssm_snap = b->draft_gdp_conv_snap = NULL;
     b->rot_signs_buf = b->all_ones_mask = b->dummy_buf = NULL;
+    b->s_loop_row_ids = NULL;
     b->s_lora_mid = NULL;
     b->s_fitq_x = b->s_fitq_xscale = b->s_fitq_xsuma = NULL;
     b->s_fitq_xscale2 = b->s_fitq_xsuma2 = NULL;
@@ -3943,6 +4066,7 @@ static dory2_status_t bind_model_and_alloc_pools(dory2_mac_backend_t *b, bool is
     st = chk_st(st, track_buf(b, M * 4u, &b->s_kv_len));
     st = chk_st(st, track_buf(b, (size_t)b->max_slots * b->bt_stride * 4u, &b->s_block_table));
     st = chk_st(st, track_buf(b, (size_t)M * 4u, &b->s_slot_ids));
+    st = chk_st(st, track_buf(b, (size_t)(DORY2_CFG_LOOP_COND_MAX_LOOPS + 1u) * dory2_align_up((size_t)M, 64u) * 4u, &b->s_loop_row_ids));
     st = chk_st(st, track_buf(b, (size_t)M * H * 4u, &b->s_h_in));
     st = chk_st(st, track_buf(b, (size_t)M * H * 4u, &b->s_state));
     if (b->cfg.loopcd_enabled) st = chk_st(st, track_buf(b, (size_t)M * H * 4u, &b->s_loopcd_early));
@@ -4142,6 +4266,7 @@ static void *sched_worker_main(void *arg) {
     uint32_t *grp_idx = (uint32_t *)malloc((size_t)LM * sizeof(*grp_idx));
     uint32_t *grp_sids = (uint32_t *)malloc((size_t)LM * sizeof(*grp_sids));
     uint32_t *grp_kvl = (uint32_t *)malloc((size_t)LM * sizeof(*grp_kvl));
+    uint32_t *grp_loops_arr = (uint32_t *)malloc((size_t)LM * sizeof(*grp_loops_arr));
     dory2_token_t *grp_toks = (dory2_token_t *)malloc((size_t)LM * sizeof(*grp_toks));
     int32_t *grp_pos = (int32_t *)malloc((size_t)LM * sizeof(*grp_pos));
     dory2_token_t *pf_toks = (dory2_token_t *)malloc((size_t)b->max_m * sizeof(*pf_toks));
@@ -4150,10 +4275,10 @@ static void *sched_worker_main(void *arg) {
     dory2_token_t *nxt = (dory2_token_t *)malloc((size_t)LM * sizeof(*nxt));
     d2_sh_sample_cfg_t *scfg = (d2_sh_sample_cfg_t *)malloc((size_t)LM * sizeof(*scfg));
     float *probs = (float *)malloc((size_t)LM * sizeof(*probs));
-    if (!slots || !logits_row || !scratch_p || !grp_idx || !grp_sids || !grp_kvl ||
+    if (!slots || !logits_row || !scratch_p || !grp_idx || !grp_sids || !grp_kvl || !grp_loops_arr ||
         !grp_toks || !grp_pos || !pf_toks || !pf_pos || !pf_kvl || !nxt || !scfg || !probs) {
         free(slots); free(logits_row); free(scratch_p);
-        free(grp_idx); free(grp_sids); free(grp_kvl);
+        free(grp_idx); free(grp_sids); free(grp_kvl); free(grp_loops_arr);
         free(grp_toks); free(grp_pos); free(pf_toks); free(pf_pos); free(pf_kvl);
         free(nxt); free(scfg); free(probs);
         return NULL;
@@ -4180,7 +4305,7 @@ static void *sched_worker_main(void *arg) {
                 pthread_mutex_unlock(&b->sched_mu);
                 b->live_slots = NULL;
                 free(slots); free(logits_row); free(scratch_p);
-                free(grp_idx); free(grp_sids); free(grp_kvl);
+                free(grp_idx); free(grp_sids); free(grp_kvl); free(grp_loops_arr);
                 free(grp_toks); free(grp_pos); free(pf_toks); free(pf_pos); free(pf_kvl);
                 free(nxt); free(scfg); free(probs);
                 return NULL;
@@ -4501,13 +4626,14 @@ static void *sched_worker_main(void *arg) {
             bool pf_greedy = (sl->sc.temperature <= 0.0f);
             grp_idx[n_pf] = pf_sid;
             grp_sids[n_pf] = sl->slot_id;
+            grp_loops_arr[n_pf] = sl->loops;
             n_pf++;
             for (uint32_t j = 0u; j < S && n_pf < pf_cap; ++j) {
                 if (j == pf_sid) continue;
                 d2_batch_slot_t *sj = &slots[j];
                 if (!sj->active || !sj->prefilling || sj->waiting_sf || sj->needs_route) continue;
                 if (sj->sr->req->cancel_flag && *sj->sr->req->cancel_flag) continue;
-                if (sj->loops != sl->loops || sj->lora_id != sl->lora_id) continue;
+                if (sj->lora_id != sl->lora_id) continue;
                 uint32_t rem_j = sj->prompt_len - sj->prefill_done;
                 if (rem_j < ch) continue;
                 if ((rem_j == ch) != last) continue;
@@ -4515,7 +4641,20 @@ static void *sched_worker_main(void *arg) {
                 if (sj->sc.temperature > 0.0f) pf_greedy = false;
                 grp_idx[n_pf] = j;
                 grp_sids[n_pf] = sj->slot_id;
+                grp_loops_arr[n_pf] = sj->loops;
                 n_pf++;
+            }
+            /* Stable insertion-sort descending by loops for zero-copy prefix-descending single-sweep prefill. */
+            for (uint32_t pi = 1u; pi < n_pf; ++pi) {
+                uint32_t ki = grp_idx[pi], ks = grp_sids[pi], kl = grp_loops_arr[pi];
+                uint32_t pj = pi;
+                while (pj > 0u && grp_loops_arr[pj - 1u] < kl) {
+                    grp_idx[pj] = grp_idx[pj - 1u];
+                    grp_sids[pj] = grp_sids[pj - 1u];
+                    grp_loops_arr[pj] = grp_loops_arr[pj - 1u];
+                    pj--;
+                }
+                grp_idx[pj] = ki; grp_sids[pj] = ks; grp_loops_arr[pj] = kl;
             }
             for (uint32_t pi = 0u; pi < n_pf; ++pi) {
                 d2_batch_slot_t *sj = &slots[grp_idx[pi]];
@@ -4538,11 +4677,11 @@ static void *sched_worker_main(void *arg) {
             pthread_mutex_lock(&b->mu);
             dory2_status_t st = b->offloaded ? DORY2_ERR_OFFLOADED : DORY2_OK;
             if (st == DORY2_OK) {
-                st = run_forward_exec(b, pf_toks, pf_pos, grp_sids, pf_kvl,
-                                      n_pf, ch, sl->loops, sl->lora_id, false, false, 0u, 0u,
-                                      NULL, last ? nxt : NULL,
-                                      (last && !pf_greedy) ? scfg : NULL,
-                                      (last && !pf_greedy) ? probs : NULL, NULL);
+                st = run_forward_exec_mixed(b, pf_toks, pf_pos, grp_sids, pf_kvl, grp_loops_arr,
+                                            n_pf, ch, sl->lora_id, false, false, 0u, 0u,
+                                            NULL, last ? nxt : NULL,
+                                            (last && !pf_greedy) ? scfg : NULL,
+                                            (last && !pf_greedy) ? probs : NULL, NULL);
             }
             if (st == DORY2_OK) {
                 for (uint32_t pi = 0u; pi < n_pf; ++pi) {
@@ -4601,13 +4740,14 @@ static void *sched_worker_main(void *arg) {
             }
         }
 
-        /* 3. Emit current tokens & build priority-ordered uniform-(loops, lora_id) decode batch (fair RR + P0 fast-lane) */
-        uint32_t n_act = 0u, grp_loops = 0u;
+        /* 3. Emit current tokens & build priority-ordered single-sweep mixed-depth decode batch grouped by lora_id (fair RR + P0 fast-lane) */
+        uint32_t n_act = 0u;
+        bool has_grp_lora = false;
         int32_t grp_lora = -1;
         bool all_greedy = true;
 
         /* Real P0 fast-lane pinning: only clamp to fast_lane_m when P0 competes with P2/P3 slots,
-         * so homogeneous high-concurrency sweeps (C=64..512+) decode in a single trunk weight read. */
+         * so high-concurrency sweeps (C=64..512+) decode in a single trunk weight read across mixed K in {1,2,4}. */
         bool has_p0_dec = false, has_p3_dec = false;
         for (uint32_t i = 0u; i < S; ++i) {
             if (slots[i].active && !slots[i].prefilling && !slots[i].waiting_sf) {
@@ -4620,7 +4760,7 @@ static void *sched_worker_main(void *arg) {
                        ? b->cfg.fast_lane_m : LM;
 
         /* Pick P0 slots first, then P1..P3, scanning round-robin from rr_cursor to prevent starvation
-         * across mixed-loop dynamic routing batches (K=1 / K=2 / K=4). */
+         * when multiple LoRA adapters or cap_m splits compete. */
         uint32_t start_rr = rr_cursor % S;
         uint32_t next_rr = start_rr;
         bool found_skipped = false;
@@ -4640,7 +4780,7 @@ static void *sched_worker_main(void *arg) {
                     dory2_metrics_record_cancel(b->metrics);
                     finish = true;
                 } else {
-                    if (grp_loops != 0u && (sl->loops != grp_loops || sl->lora_id != grp_lora)) {
+                    if (has_grp_lora && sl->lora_id != grp_lora) {
                         if (!found_skipped) { first_skipped = i; found_skipped = true; }
                         continue;
                     }
@@ -4670,13 +4810,14 @@ static void *sched_worker_main(void *arg) {
                     sched_finish_req(sr, DORY2_OK);
                     continue;
                 }
-                if (grp_loops == 0u) { grp_loops = sl->loops; grp_lora = sl->lora_id; }
-                if (sl->loops == grp_loops && sl->lora_id == grp_lora && n_act < cap_m) {
+                if (!has_grp_lora) { has_grp_lora = true; grp_lora = sl->lora_id; }
+                if (sl->lora_id == grp_lora && n_act < cap_m) {
                     grp_idx[n_act] = i;
                     grp_toks[n_act] = sl->cur;
                     grp_pos[n_act] = sl->pos;
                     grp_sids[n_act] = sl->slot_id;
                     grp_kvl[n_act] = (uint32_t)(sl->pos + 1);
+                    grp_loops_arr[n_act] = sl->loops;
                     if (sl->sc.temperature > 0.0f) all_greedy = false;
                     n_act++;
                     next_rr = (i + 1u) % S;
@@ -4689,6 +4830,25 @@ static void *sched_worker_main(void *arg) {
         rr_cursor = found_skipped ? first_skipped : next_rr;
         if (n_act == 0u) continue;
 
+        /* Stable insertion-sort descending by loops so Core loop t runs on contiguous prefix [0..M_t). */
+        for (uint32_t gi = 1u; gi < n_act; ++gi) {
+            uint32_t ki = grp_idx[gi], ks = grp_sids[gi], kk = grp_kvl[gi], kl = grp_loops_arr[gi];
+            dory2_token_t kt = grp_toks[gi];
+            int32_t kp = grp_pos[gi];
+            uint32_t gj = gi;
+            while (gj > 0u && grp_loops_arr[gj - 1u] < kl) {
+                grp_idx[gj] = grp_idx[gj - 1u];
+                grp_toks[gj] = grp_toks[gj - 1u];
+                grp_pos[gj] = grp_pos[gj - 1u];
+                grp_sids[gj] = grp_sids[gj - 1u];
+                grp_kvl[gj] = grp_kvl[gj - 1u];
+                grp_loops_arr[gj] = grp_loops_arr[gj - 1u];
+                gj--;
+            }
+            grp_idx[gj] = ki; grp_toks[gj] = kt; grp_pos[gj] = kp;
+            grp_sids[gj] = ks; grp_kvl[gj] = kk; grp_loops_arr[gj] = kl;
+        }
+
         double t_step0 = dory2_now_ms();
         pthread_mutex_lock(&b->mu);
         dory2_status_t st = b->offloaded ? DORY2_ERR_OFFLOADED : DORY2_OK;
@@ -4697,8 +4857,8 @@ static void *sched_worker_main(void *arg) {
         }
         if (st == DORY2_OK) {
             if (all_greedy) {
-                st = run_forward_exec(b, grp_toks, grp_pos, grp_sids, grp_kvl, n_act, 1u,
-                                      grp_loops, grp_lora, false, true, 0u, 0u, NULL, nxt, NULL, NULL, NULL);
+                st = run_forward_exec_mixed(b, grp_toks, grp_pos, grp_sids, grp_kvl, grp_loops_arr, n_act, 1u,
+                                            grp_lora, false, true, 0u, 0u, NULL, nxt, NULL, NULL, NULL);
             } else {
                 for (uint32_t g = 0u; g < n_act; ++g) {
                     d2_batch_slot_t *sl = &slots[grp_idx[g]];
@@ -4710,8 +4870,8 @@ static void *sched_worker_main(void *arg) {
                     scfg[g].seed_hi  = dory2_rng_u32(&sl->rng);
                     scfg[g]._p0 = scfg[g]._p1 = 0u;
                 }
-                st = run_forward_exec(b, grp_toks, grp_pos, grp_sids, grp_kvl, n_act, 1u,
-                                      grp_loops, grp_lora, false, true, 0u, 0u, NULL, nxt, scfg, probs, NULL);
+                st = run_forward_exec_mixed(b, grp_toks, grp_pos, grp_sids, grp_kvl, grp_loops_arr, n_act, 1u,
+                                            grp_lora, false, true, 0u, 0u, NULL, nxt, scfg, probs, NULL);
                 if (st == DORY2_OK) {
                     for (uint32_t g = 0u; g < n_act; ++g) slots[grp_idx[g]].cur_prob = probs[g];
                 }
@@ -4838,8 +4998,9 @@ dory2_status_t dory2_mac_backend_init(dory2_mac_backend_t **out, const dory2_mac
     b->host_bt_arr  = (uint32_t *)malloc((size_t)b->max_m * sizeof(uint32_t));
     b->host_pos_arr = (int32_t *)malloc((size_t)b->max_m * sizeof(int32_t));
     b->host_kvl_arr = (uint32_t *)malloc((size_t)b->max_m * sizeof(uint32_t));
+    b->host_loop_row_arr = (uint32_t *)malloc((size_t)(DORY2_CFG_LOOP_COND_MAX_LOOPS + 1u) * dory2_align_up((size_t)b->max_m, 64u) * sizeof(uint32_t));
     dory2_status_t st = DORY2_ERR_NOMEM;
-    if (!b->host_bt_arr || !b->host_pos_arr || !b->host_kvl_arr) goto fail;
+    if (!b->host_bt_arr || !b->host_pos_arr || !b->host_kvl_arr || !b->host_loop_row_arr) goto fail;
 
     dory2_mac_init_default_geom(&b->geom);
     pthread_mutex_init(&b->mu, NULL);
@@ -5129,6 +5290,7 @@ void dory2_mac_backend_destroy(dory2_mac_backend_t *b) {
     free(b->host_bt_arr);
     free(b->host_pos_arr);
     free(b->host_kvl_arr);
+    free(b->host_loop_row_arr);
     if (b->ngram) dory2_ngram_destroy(b->ngram);
     free(b->spec_v_logits);
     free(b->spec_draft_logits);
@@ -5834,13 +5996,14 @@ dory2_status_t dory2_mac_generate_batch(dory2_mac_backend_t *b, const dory2_gen_
     uint32_t *grp_idx = (uint32_t *)malloc((size_t)LM * sizeof(*grp_idx));
     uint32_t *grp_sids = (uint32_t *)malloc((size_t)LM * sizeof(*grp_sids));
     uint32_t *grp_kvl = (uint32_t *)malloc((size_t)LM * sizeof(*grp_kvl));
+    uint32_t *grp_loops_arr = (uint32_t *)malloc((size_t)LM * sizeof(*grp_loops_arr));
     dory2_token_t *grp_toks = (dory2_token_t *)malloc((size_t)LM * sizeof(*grp_toks));
     int32_t *grp_pos = (int32_t *)malloc((size_t)LM * sizeof(*grp_pos));
     dory2_token_t *nxt = (dory2_token_t *)malloc((size_t)LM * sizeof(*nxt));
     d2_sh_sample_cfg_t *scfg = (d2_sh_sample_cfg_t *)malloc((size_t)LM * sizeof(*scfg));
     float *probs = (float *)malloc((size_t)LM * sizeof(*probs));
     dory2_status_t st = DORY2_OK;
-    if (!slots || !logits_row || !scratch_p || !grp_idx || !grp_sids || !grp_kvl ||
+    if (!slots || !logits_row || !scratch_p || !grp_idx || !grp_sids || !grp_kvl || !grp_loops_arr ||
         !grp_toks || !grp_pos || !nxt || !scfg || !probs) { st = DORY2_ERR_NOMEM; goto cleanup; }
 
     for (size_t i = 0u; i < B; ++i) {
@@ -6010,7 +6173,8 @@ dory2_status_t dory2_mac_generate_batch(dory2_mac_backend_t *b, const dory2_gen_
 
     size_t rr_cursor = 0u;
     for (;;) {
-        uint32_t n_act = 0u, grp_loops = 0u;
+        uint32_t n_act = 0u;
+        bool has_grp_lora = false;
         int32_t grp_lora = -1;
         bool all_greedy = true;
         size_t start_rr = rr_cursor % B;
@@ -6039,7 +6203,7 @@ dory2_status_t dory2_mac_generate_batch(dory2_mac_backend_t *b, const dory2_gen_
                 if (sl->sr->req->on_done) sl->sr->req->on_done(sl->sr->req->on_done_ctx, DORY2_OK, sl->sr->out_stats);
                 continue;
             }
-            if (grp_loops != 0u && (sl->loops != grp_loops || sl->lora_id != grp_lora)) {
+            if (has_grp_lora && sl->lora_id != grp_lora) {
                 if (!found_skipped) { first_skipped = i; found_skipped = true; }
                 continue;
             }
@@ -6063,12 +6227,13 @@ dory2_status_t dory2_mac_generate_batch(dory2_mac_backend_t *b, const dory2_gen_
                 if (sl->sr->req->on_done) sl->sr->req->on_done(sl->sr->req->on_done_ctx, DORY2_OK, sl->sr->out_stats);
                 continue;
             }
-            if (grp_loops == 0u) { grp_loops = sl->loops; grp_lora = sl->lora_id; }
-            if (sl->loops == grp_loops && sl->lora_id == grp_lora && n_act < LM) {
+            if (!has_grp_lora) { has_grp_lora = true; grp_lora = sl->lora_id; }
+            if (sl->lora_id == grp_lora && n_act < LM) {
                 st = dory2_kv_pool_alloc_range(b->kv_pool, sl->slot_id, sl->pos, 1u);
                 if (st != DORY2_OK) goto cleanup;
                 grp_idx[n_act] = (uint32_t)i; grp_toks[n_act] = sl->cur; grp_pos[n_act] = sl->pos;
                 grp_sids[n_act] = sl->slot_id; grp_kvl[n_act] = (uint32_t)(sl->pos + 1);
+                grp_loops_arr[n_act] = sl->loops;
                 if (sl->sc.temperature > 0.0f) all_greedy = false;
                 n_act++;
                 next_rr = (i + 1u) % B;
@@ -6080,10 +6245,29 @@ dory2_status_t dory2_mac_generate_batch(dory2_mac_backend_t *b, const dory2_gen_
         rr_cursor = found_skipped ? first_skipped : next_rr;
         if (n_act == 0u) break;
 
+        /* Stable insertion-sort descending by loops so Core loop t runs on contiguous prefix [0..M_t). */
+        for (uint32_t gi = 1u; gi < n_act; ++gi) {
+            uint32_t ki = grp_idx[gi], ks = grp_sids[gi], kk = grp_kvl[gi], kl = grp_loops_arr[gi];
+            dory2_token_t kt = grp_toks[gi];
+            int32_t kp = grp_pos[gi];
+            uint32_t gj = gi;
+            while (gj > 0u && grp_loops_arr[gj - 1u] < kl) {
+                grp_idx[gj] = grp_idx[gj - 1u];
+                grp_toks[gj] = grp_toks[gj - 1u];
+                grp_pos[gj] = grp_pos[gj - 1u];
+                grp_sids[gj] = grp_sids[gj - 1u];
+                grp_kvl[gj] = grp_kvl[gj - 1u];
+                grp_loops_arr[gj] = grp_loops_arr[gj - 1u];
+                gj--;
+            }
+            grp_idx[gj] = ki; grp_toks[gj] = kt; grp_pos[gj] = kp;
+            grp_sids[gj] = ks; grp_kvl[gj] = kk; grp_loops_arr[gj] = kl;
+        }
+
         double t_bstep0 = dory2_now_ms();
         if (all_greedy) {
-            st = run_forward_exec(b, grp_toks, grp_pos, grp_sids, grp_kvl, n_act, 1u,
-                                  grp_loops, grp_lora, false, true, 0u, 0u, NULL, nxt, NULL, NULL, NULL);
+            st = run_forward_exec_mixed(b, grp_toks, grp_pos, grp_sids, grp_kvl, grp_loops_arr, n_act, 1u,
+                                        grp_lora, false, true, 0u, 0u, NULL, nxt, NULL, NULL, NULL);
         } else {
             for (uint32_t g = 0u; g < n_act; ++g) {
                 d2_batch_slot_t *sl = &slots[grp_idx[g]];
@@ -6095,8 +6279,8 @@ dory2_status_t dory2_mac_generate_batch(dory2_mac_backend_t *b, const dory2_gen_
                 scfg[g].seed_hi  = dory2_rng_u32(&sl->rng);
                 scfg[g]._p0 = scfg[g]._p1 = 0u;
             }
-            st = run_forward_exec(b, grp_toks, grp_pos, grp_sids, grp_kvl, n_act, 1u,
-                                  grp_loops, grp_lora, false, true, 0u, 0u, NULL, nxt, scfg, probs, NULL);
+            st = run_forward_exec_mixed(b, grp_toks, grp_pos, grp_sids, grp_kvl, grp_loops_arr, n_act, 1u,
+                                        grp_lora, false, true, 0u, 0u, NULL, nxt, scfg, probs, NULL);
             if (st == DORY2_OK) for (uint32_t g = 0u; g < n_act; ++g) slots[grp_idx[g]].cur_prob = probs[g];
         }
         if (st != DORY2_OK) goto cleanup;
@@ -6119,7 +6303,7 @@ cleanup:
         free(slots);
     }
     free(logits_row); free(scratch_p);
-    free(grp_idx); free(grp_sids); free(grp_kvl);
+    free(grp_idx); free(grp_sids); free(grp_kvl); free(grp_loops_arr);
     free(grp_toks); free(grp_pos); free(nxt); free(scfg); free(probs);
     pthread_mutex_unlock(&b->mu);
     return st;
