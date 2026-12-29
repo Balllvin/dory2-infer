@@ -452,7 +452,8 @@ class Dory2Attention(nn.Module):
 
         use_native_gqa = False
         if self.n_kv_heads != self.n_heads:
-            use_native_gqa = _sdpa_supports_enable_gqa()
+            sm_ge_8 = (not q.is_cuda) or (torch.cuda.get_device_capability(q.device)[0] >= 8)
+            use_native_gqa = _sdpa_supports_enable_gqa() and sm_ge_8
             if use_native_gqa:
                 k_rep, v_rep = k_all, v_all
             else:
@@ -505,14 +506,27 @@ class Dory2MLP(nn.Module):
         self.up_proj = nn.Linear(h, inter, bias=False)
         self.down_proj = nn.Linear(inter, h, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = _decode_linear(self.up_proj, x)
+    def _mlp_chunk(self, xs: torch.Tensor) -> torch.Tensor:
+        h = _decode_linear(self.up_proj, xs)
         if h.dtype == torch.float16:
             # Guard against float16 overflow in ReLU^2 (max float16 = 65504 -> sqrt = 255.94).
             h = F.relu(h.float()).square().clamp(max=65504.0).to(torch.float16)
         else:
             h = F.relu(h).square()
         return _decode_linear(self.down_proj, h)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[1] > 2048 and x.is_cuda:
+            parts: list[torch.Tensor] = []
+            use_c = torch.is_grad_enabled() and x.requires_grad
+            for s0 in range(0, x.shape[1], 2048):
+                xs = x[:, s0 : s0 + 2048, :]
+                if use_c:
+                    parts.append(_grad_checkpoint(self._mlp_chunk, xs, use_reentrant=False))
+                else:
+                    parts.append(self._mlp_chunk(xs))
+            return torch.cat(parts, dim=1)
+        return self._mlp_chunk(x)
 
 
 class Dory2GDP(nn.Module):

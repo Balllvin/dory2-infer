@@ -21,17 +21,19 @@ Dynamic Looping uses Router v2 (`ContextEMADory2Router`, `< 1 MB` in FP16) over 
 
 ### `metal/` (Apple Silicon, pure C11 + Metal 4)
 
-The macOS backend compiles as a single C11 binary (`dory2-mac`) with runtime MSL 4.0 shaders and an OpenAI-compatible HTTP/SSE server (`/v1/chat/completions`, `/v1/responses`, `/v1/models`). It supports FITQ 2.0 (`5.05 bpw`) dequantization, BF16/Q8/Q4/NVFP4 KV caches with optional FWHT-128 KV rotation, Dynamic Looping routers via `D2RT v1` (EMA) and native `D2RT v3` (`version == 3`, CORN Multi-Scale with turn-metadata propagation and `-ffp-contract=off` precision), lossless `loop_draft` speculative decoding, and concurrent Multi-LoRA hot-loading for up to 8 resident adapters selectable per request (`model:adapter` or `lora_adapter`).
+The macOS backend compiles as a single C11 binary (`dory2-mac`) with runtime MSL 4.0 shaders and an OpenAI-compatible HTTP/SSE server (`/v1/chat/completions`, `/v1/responses`, `/v1/models`). It supports FITQ 2.0 (`5.05 bpw`) dequantization, BF16/Q8/Q4/NVFP4 KV caches with optional FWHT-128 KV rotation, loop-depth-isolated radix KV prefix caching, single-sweep mixed-depth continuous batching (verified on Apple M5 Pro with `0.000000` max logit diff vs solo decode), Dynamic Looping routers via `D2RT v1` (EMA) and native `D2RT v3` (`version == 3`, CORN Multi-Scale with turn-metadata propagation and `-ffp-contract=off` precision), lossless `loop_draft` speculative decoding, and concurrent Multi-LoRA hot-loading for up to 8 resident adapters selectable per request (`model:adapter` or `lora_adapter`).
 
 ### `cuda/` (NVIDIA SM75 / SM80 / SM89, C++20 + CUDA)
 
 The CUDA backend builds `libdory_l4.so` for Turing (`sm_75`), Ampere (`sm_80`), and Ada (`sm_89`) GPUs without cuBLAS or cuDNN. It provides precision-strict kernels (`--use_fast_math` omitted on recurrence and reduction units) for Router v2, sparse `ReLU^2` down-projection (`Sp-Union`), `M = 3` GDP decode and Householder `TreeWY` verification, NoPE FlashAttention-2 with paged Q8/Q4 KV, FiLM/LoRA conditioning, FITQ 2.0 weight adaptation, CUDA Graph bucketing, and deterministic split-V sampling. Reference Python modules in `cuda/python/` cover:
 
-- `dory2_torch.py`: standalone pure-PyTorch Dory 2.0 4B implementation (elastic `K in {1, 2, 3, 4}`, `per_loop` / `last_loop` NoPE KV, Order-3 GDP, compact safetensors save/load).
-- `dory2_triton_gdp.py`: fused Triton 3.8.0 Order-3 GDP kernels (`M_wy = 16` IEEE FP32 blockwise WY, 3-tap causal conv1d continuity, fused gated group RMSNorm, and 4K time-tiled backward scan) with exact FP32 PyTorch CPU fallbacks.
-- `sdl_engine.py`: Super Dynamic Looping (SDL) mid-generation per-token/chunk dynamic looping engine with anchor-read-only WY prefix commit, `H13RingBuffer`, upward `1 -> 4` / `2 -> 4` / `1 -> 2` backfill, Mode C Deep-Anchor `K = 2` (`(0, 3) -> (0, 1)`), Mode B (`a = 4` + 3-token conv1d flush grace), `dual_track_k1`, and `ThreeLaneCDBScheduler`.
-- `train_sdl_probe.py`: offline self-built dual-tap oracle labeler (Viterbi dwell smoothing), `Rank32DualTapTriggerProbe` trainer (`BCE_delta` + annealed load bias), and finite-sample Compositional Conformal Risk Control calibrator.
-- `run_sdl_live_bench.py`: end-to-end self-built SDL benchmark runner (`fixed_k4` / `fixed_k2` / `fixed_k1` / `sdl_hybrid_v1` / `sdl_full_bidir`) with physics-only VRAM context limits and UUID needle-in-`K=1`-gap state-continuity checks.
+- `dory2_torch.py`: standalone pure-PyTorch Dory 2.0 4B implementation (elastic `K in {1, 2, 3, 4}`, zero-copy prefix-descending single-sweep mixed-depth decode, dynamic `slice_cache` compaction, chunked long-context MLP, SM75-safe GQA dispatch, `per_loop` / `last_loop` NoPE KV, Order-3 GDP, compact safetensors save/load).
+- `dory2_triton_gdp.py`: fused Triton 3.8.0 Order-3 GDP kernels (`M_wy = 16` IEEE FP32 blockwise WY, chunked 3-tap causal conv1d continuity, fused gated group RMSNorm, time-tiled no-grad/backward scan, and batch- & left-pad-invariant fused `triton_gqa_decode`) with exact FP32 PyTorch CPU fallbacks.
+- `router_loader.py`: standalone unified router loader supporting both `D2RT v3` / PyTorch CORN Multi-Scale Router v3 (Beta calibration, 2-stratum Mondrian cascade, deterministic post-tool-error `K >= 2` safety floor) and legacy `D2RT v1` / Router v2 EMA checkpoints.
+- `serve_dory2_openai.py`: standalone continuous-batching single-sweep mixed-depth OpenAI HTTP/SSE server (`--loops dynamic`, `--router`, `--lora-dir`, startup-merged or runtime LoRA adapters, physics-only VRAM context limits).
+- `sdl_engine.py`: Super Dynamic Looping (SDL) mid-generation per-token/chunk dynamic looping engine with `BatchedSDLEngine`, anchor-read-only WY prefix commit, `H13RingBuffer`, upward `1 -> 4` / `2 -> 4` / `1 -> 2` backfill, lossless `K = 2 -> K = 1` and Mode C Deep-Anchor `K = 2` (`(0, 3) -> (0, 1)`) de-escalation, Mode B (`a = 4` + 3-token conv1d flush grace), `dual_track_k1`, 3-level CompCRC `AsymmetricHysteresisController`, and `ThreeLaneCDBScheduler`.
+- `train_sdl_probe.py`: offline self-built dual-tap oracle labeler (Viterbi dwell smoothing), `Rank32DualTapTriggerProbe` trainer (`BCE_delta` + annealed load bias), multi-alpha CompCRC sweep, and zero-pickle Castagnoli CRC32C `.d2sp` binary probe export/loader.
+- `run_sdl_live_bench.py`: end-to-end self-built SDL benchmark runner (`fixed_k4` / `fixed_k2` / `fixed_k1` / `sdl_hybrid_v1` / `sdl_full_bidir`) with `.d2sp` auto-loading, physics-only VRAM context limits, `think`/`answer` loop telemetry, and UUID needle-in-`K=1`-gap state-continuity checks.
 - `dory_l4_bridge.py`, `router_v2_ref.py`, and `eagle3_packloop.py`: ctypes bridge, Router v2 reference, and `PackLoop` / `DirectEAGLE31Drafter` / `M3TreeWYVerifier`.
 
 ### `hip_gfx906/` (AMD Radeon Pro VII `gfx906`, 16 GB HBM2)
@@ -112,7 +114,19 @@ python3 metal/scripts/export_router_v2_d2rt.py --input router_v2.pt --output rou
 cd cuda
 make CUDA_ARCH=auto all          # or CUDA_ARCH=sm_89, sm_80, sm_75, fatbin
 ./tests/verify_sm89_build.sh     # clean SM89 ptxas zero-spill audit + host tests + ctypes check
-pytest -q tests/test_dory2_triton_gdp.py tests/test_sdl_engine.py tests/test_sdl_live_pipeline.py
+pytest -q tests/test_router_loader.py tests/test_mixed_depth_single_sweep.py tests/test_dory2_triton_gdp.py tests/test_sdl_engine.py tests/test_sdl_batched.py tests/test_sdl_live_pipeline.py
+```
+
+Run the continuous-batching GPU OpenAI server with unified Router v2/v3:
+
+```bash
+python3 cuda/python/serve_dory2_openai.py \
+  --model-dir ./models/dory2-4b \
+  --router ./router.d2rt \
+  --loops dynamic \
+  --host 127.0.0.1 \
+  --port 8205 \
+  --max-batch 8
 ```
 
 ### AMD Radeon Pro VII (`hip_gfx906/`)

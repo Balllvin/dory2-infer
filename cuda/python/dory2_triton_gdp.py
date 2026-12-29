@@ -21,6 +21,7 @@ or when Triton is unavailable, guaranteeing 100% parity and testability on any m
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -133,13 +134,47 @@ def _causal_conv1d_silu_ref(
     w = weight.view(weight.shape[0], 1, -1)
     conv_k = w.shape[-1]
     c_len = conv_k - 1
+    b, t_len, d_dim = mixed.shape
+    if t_len > 2048 and mixed.is_cuda:
+        tile = 2048
+        prev_s = conv_state.to(mixed.dtype) if conv_state is not None else torch.zeros((b, d_dim, c_len), dtype=mixed.dtype, device=mixed.device)
+        use_c = torch.is_grad_enabled() and (mixed.requires_grad or w.requires_grad)
+        if use_c:
+            from torch.utils.checkpoint import checkpoint as _ckpt
+
+            def _conv_tile_fn(m_seg: torch.Tensor, p_s: torch.Tensor, w_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                seg_ct = m_seg.transpose(1, 2).contiguous()
+                seg_in = torch.cat([p_s, seg_ct], dim=-1)
+                nxt_s = seg_in[:, :, -c_len:]
+                y_seg = F.conv1d(seg_in.float(), w_t.float(), bias=None, groups=d_dim)
+                return F.silu(y_seg).transpose(1, 2).contiguous(), nxt_s
+
+            parts_g: list[torch.Tensor] = []
+            for s0 in range(0, t_len, tile):
+                s1 = min(t_len, s0 + tile)
+                out_seg, prev_s = _ckpt(_conv_tile_fn, mixed[:, s0:s1, :], prev_s, w, use_reentrant=False)
+                parts_g.append(out_seg)
+            return torch.cat(parts_g, dim=1), prev_s.detach().contiguous()
+        w_f = w.float()
+        parts: list[torch.Tensor] = []
+        for s0 in range(0, t_len, tile):
+            s1 = min(t_len, s0 + tile)
+            seg_ct = mixed[:, s0:s1, :].transpose(1, 2).contiguous()
+            seg_in = torch.cat([prev_s, seg_ct], dim=-1)
+            prev_s = seg_in[:, :, -c_len:]
+            y_seg = F.conv1d(seg_in.float(), w_f, bias=None, groups=d_dim)
+            parts.append(F.silu(y_seg).transpose(1, 2).contiguous())
+            del seg_ct, seg_in, y_seg
+        return torch.cat(parts, dim=1), prev_s.detach().contiguous()
     mixed_ct = mixed.transpose(1, 2).contiguous()  # [B, D, T]
     if conv_state is not None:
         conv_in = torch.cat([conv_state.to(mixed_ct.dtype), mixed_ct], dim=-1)
     else:
         conv_in = F.pad(mixed_ct, (c_len, 0))
+    del mixed_ct
     new_state = conv_in[:, :, -c_len:].detach().contiguous()
     y = F.conv1d(conv_in.float(), w.float(), bias=None, groups=w.shape[0])
+    del conv_in
     return F.silu(y).transpose(1, 2).contiguous(), new_state
 
 
@@ -1581,9 +1616,21 @@ def triton_gdp_chunkwise_wy(
         t.requires_grad for t in (conv_out, b_raw, a_raw, A_log, dt_bias, S0)
     )
 
+    eff_tile = int(time_tile_tokens)
+    env_tile = os.environ.get("DORY2_GDP_TIME_TILE_TOKENS", "").strip()
+    if env_tile.isdigit() and eff_tile > 0:
+        eff_tile = min(eff_tile, int(env_tile))
+    elif eff_tile > 1024 and conv_out.is_cuda:
+        try:
+            tot_vram = int(torch.cuda.get_device_properties(conv_out.device).total_memory)
+            if tot_vram <= 18 * (1024 ** 3):
+                eff_tile = 1024
+        except Exception:
+            pass
+
     if needs_grad:
         use_tri_scan = _can_use_triton(conv_out, force_ref=force_ref)
-        tile = int(time_tile_tokens)
+        tile = eff_tile
         t_total = conv_out.shape[1]
         if tile > 0 and t_total > tile:
             # 4K time-tiled state-carrying GDP backward: checkpoints ONLY boundary S_t (~0.75 MiB),
@@ -1628,6 +1675,33 @@ def triton_gdp_chunkwise_wy(
             chunk_tokens=ct, qk_scale=scale,
             use_triton_scan=use_tri_scan,
         )
+
+    tile_ng = eff_tile
+    if tile_ng > 0 and conv_out.shape[1] > tile_ng:
+        o_tiles_ng: list[torch.Tensor] = []
+        S_cur_ng = S0.float()
+        t_tot_ng = conv_out.shape[1]
+        for s0 in range(0, t_tot_ng, tile_ng):
+            s1_idx = min(t_tot_ng, s0 + tile_ng)
+            o_seg_ng, S_cur_ng = triton_gdp_chunkwise_wy(
+                conv_out[:, s0:s1_idx, :],
+                b_raw[:, s0:s1_idx, :],
+                a_raw[:, s0:s1_idx, :],
+                A_log,
+                dt_bias,
+                S_cur_ng,
+                hv=hv,
+                v_dim=v_dim,
+                hk=hk,
+                k_dim=k_dim,
+                m_hh=m_hh,
+                chunk_tokens=ct,
+                qk_scale=scale,
+                force_ref=force_ref,
+                time_tile_tokens=0,
+            )
+            o_tiles_ng.append(o_seg_ng)
+        return torch.cat(o_tiles_ng, dim=1), S_cur_ng
 
     c_sub = ct * m_hh
     can_triton_full = (
@@ -1877,6 +1951,7 @@ def dory2_gdp_triton_forward(
     b_raw = lin(mixer.b_proj, x).float()
     a_raw = lin(mixer.a_proj, x).float()
     mixed = torch.cat([v_raw, k_raw, q_raw], dim=-1)  # [B, T, conv_dim]
+    del v_raw, k_raw, q_raw
 
     if cu_seqlens is not None:
         cu = [int(c) for c in cu_seqlens]
@@ -1909,6 +1984,7 @@ def dory2_gdp_triton_forward(
 
     prev_conv = state.get("conv") if state is not None else None
     conv_out, new_conv = triton_causal_conv1d_silu(mixed, mixer.conv1d.weight, conv_state=prev_conv, force_ref=force_ref)
+    del mixed
     if state is not None:
         state["conv"] = new_conv.detach()
 

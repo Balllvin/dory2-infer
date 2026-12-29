@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import queue
 import sys
 import threading
 from pathlib import Path
@@ -348,11 +349,9 @@ def test_mixed_depth_validation_errors() -> None:
 
 @torch.inference_mode()
 def test_serve_bf16_openai_fixed_single_sweep_mixed_batch() -> None:
-    """Verify an OpenAI batch server runs mixed {1, 4, 2} in ONE concurrent sweep with exact parity."""
+    """Verify `serve_dory2_openai.py` runs mixed {1, 4, 2} in ONE concurrent sweep with exact parity."""
     srv_env = os.environ.get("DORY2_SERVE_SCRIPT", "").strip()
-    if not srv_env:
-        pytest.skip("Set DORY2_SERVE_SCRIPT to verify external batch engine wrapper")
-    srv_path = Path(srv_env)
+    srv_path = Path(srv_env) if srv_env else (CUDA_DIR / "python" / "serve_dory2_openai.py")
     if not srv_path.is_file():
         pytest.skip(f"DORY2_SERVE_SCRIPT not found: {srv_path}")
     spec = importlib.util.spec_from_file_location("serve_bf16_openai_fixed", srv_path)
@@ -385,6 +384,7 @@ def test_serve_bf16_openai_fixed_single_sweep_mixed_batch() -> None:
     engine.eos_ids = {11, 2}
     engine.think_end_id = None
     engine.stratum_override = None
+    engine.req_q = queue.Queue()
     engine.model = model
 
     # Spy on decode-step model.forward calls (T == 1)
