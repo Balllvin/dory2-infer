@@ -44,6 +44,7 @@ CPU_CORE_SRCS := \
 	$(SRC_DIR)/dory2_safetensors.c \
 	$(SRC_DIR)/dory2_fitq.c \
 	$(SRC_DIR)/dory2_router.c \
+	$(SRC_DIR)/dory2_sdl_probe.c \
 	$(wildcard $(SRC_DIR)/dory2_kvrot.c) \
 	$(wildcard $(SRC_DIR)/dory2_loopcd.c) \
 	$(wildcard $(SRC_DIR)/dory2_lora.c)
@@ -68,7 +69,7 @@ TOOL_BINS    := $(patsubst $(TOOLS_DIR)/%.c,$(BUILD_DIR)/tools/%,$(TOOL_SRCS))
 MSL_SRCS     := $(sort $(wildcard $(SHD_DIR)/*.metal))
 METALLIB     := $(BUILD_DIR)/dory2.metallib
 
-.PHONY: all engine dory2-mac cpu-lib tools bench metallib test-cpu test-tokenizer-parity test_tokenizer_parity test-server-unit test_server_unit test-router-parity test_router_parity test-lora-parity test-fitq-parity asan check-deps check-lean clean
+.PHONY: all engine dory2-mac cpu-lib tools bench metallib test-cpu test-tokenizer-parity test_tokenizer_parity test-server-unit test_server_unit test-router-parity test_router_parity test-sdl-probe-parity test-lora-parity test-fitq-parity asan check-deps check-lean clean
 
 all: engine cpu-lib tools metallib
 
@@ -76,6 +77,9 @@ $(OBJ_DIR) $(BUILD_DIR)/air $(BUILD_DIR)/tools:
 	@$(MKDIR_P) $@
 
 $(OBJ_DIR)/dory2_router.o: $(SRC_DIR)/dory2_router.c | $(OBJ_DIR)
+	$(CC) $(CFLAGS) -ffp-contract=off -c $< -o $@
+
+$(OBJ_DIR)/dory2_sdl_probe.o: $(SRC_DIR)/dory2_sdl_probe.c | $(OBJ_DIR)
 	$(CC) $(CFLAGS) -ffp-contract=off -c $< -o $@
 
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c | $(OBJ_DIR)
@@ -122,6 +126,14 @@ test-cpu: $(CPU_LIB)
 	else \
 		echo "NOTE: $(TEST_DIR)/test_metal_cpu.c not present yet; pure-C library built and ready"; \
 	fi
+	@if [ -f "$(TEST_DIR)/test_sdl_probe_parity.c" ]; then \
+		$(CC) $(CFLAGS) -ffp-contract=off $(TEST_DIR)/test_sdl_probe_parity.c $(CPU_LIB) $(CPU_LIBS) -o $(BUILD_DIR)/test_sdl_probe_parity && \
+		$(BUILD_DIR)/test_sdl_probe_parity; \
+	fi
+
+test-sdl-probe-parity: $(CPU_LIB)
+	$(CC) $(CFLAGS) -ffp-contract=off $(TEST_DIR)/test_sdl_probe_parity.c $(CPU_LIB) $(CPU_LIBS) -o $(BUILD_DIR)/test_sdl_probe_parity
+	$(BUILD_DIR)/test_sdl_probe_parity
 
 test-tokenizer-parity test_tokenizer_parity: $(CPU_LIB)
 	$(CC) $(CFLAGS) $(TEST_DIR)/test_tokenizer_parity.c $(CPU_LIB) $(CPU_LIBS) -o $(BUILD_DIR)/test_tokenizer_parity
@@ -160,6 +172,10 @@ asan:
 		rm -f $(OBJ_DIR)/dory2_asan_check.o; \
 		echo "PASS: all pure-C modules compile cleanly under ASan/UBSan"; \
 	fi
+	@if [ -f "$(TEST_DIR)/test_sdl_probe_parity.c" ]; then \
+		$(CC) $(ASAN_FLAGS) -ffp-contract=off $(TEST_DIR)/test_sdl_probe_parity.c $(CPU_CORE_SRCS) $(CPU_LIBS) -o $(BUILD_DIR)/test_sdl_probe_parity_asan && \
+		$(BUILD_DIR)/test_sdl_probe_parity_asan; \
+	fi
 
 # Optional offline .metallib compile (runtime MSL 4.0 compile is used on CLT 26.5)
 metallib: | $(BUILD_DIR)/air
@@ -183,7 +199,7 @@ check-deps: $(ENGINE_BIN)
 	if [ -n "$$bad_inc" ]; then \
 		echo "FAIL: forbidden include or dlopen:"; echo "$$bad_inc"; exit 1; \
 	fi
-	@for bin in $(ENGINE_BIN) $(CEILING_BIN) $(BENCH_BINS) $(TOOL_BINS) $(BUILD_DIR)/test_metal_cpu $(BUILD_DIR)/test_tokenizer_parity $(BUILD_DIR)/test_server_unit $(BUILD_DIR)/test_router_parity $(BUILD_DIR)/test_lora_metal_parity $(BUILD_DIR)/test_fitq_parity; do \
+	@for bin in $(ENGINE_BIN) $(CEILING_BIN) $(BENCH_BINS) $(TOOL_BINS) $(BUILD_DIR)/test_metal_cpu $(BUILD_DIR)/test_sdl_probe_parity $(BUILD_DIR)/test_tokenizer_parity $(BUILD_DIR)/test_server_unit $(BUILD_DIR)/test_router_parity $(BUILD_DIR)/test_lora_metal_parity $(BUILD_DIR)/test_fitq_parity; do \
 		if [ -f "$$bin" ]; then \
 			echo "otool -L $$bin:"; \
 			otool -L "$$bin"; \
