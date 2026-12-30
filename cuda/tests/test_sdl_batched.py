@@ -547,3 +547,137 @@ def test_batched_sdl_probe_triggers_and_throughput_vs_uniform_k4() -> None:
     assert p_mixed_4211 == p_uniform // 2
     assert p_mixed_2211 == (p_uniform * 6) // 16
     assert sp_2211 > 1.35
+
+
+# =============================================================================
+# 5. Anti-Oscillation Hysteresis, Zero-Rebuild Grace Arming & --baseline-json
+# =============================================================================
+
+def test_anti_oscillation_hysteresis_fast_grace_and_baseline_json(tmp_path: Path) -> None:
+    from run_sdl_live_bench import run_benchmark_suite
+    from sdl_engine import FSMDecision
+
+    unpinned = FSMDecision(
+        pin_k4=False,
+        deesc_armed=True,
+        in_think=True,
+        in_tool_call=False,
+        json_depth=0,
+        post_tool_remaining=0,
+        think_flush_remaining=0,
+        flags_fp32=(0.0, 1.0, 0.0),
+    )
+
+    # A. Noisy borderline oscillating signal (alternates 10 low / 10 borderline-high for 200 steps):
+    # Legacy (d_min=8, min_dwell_after_esc=None, min_dwell_low=0) oscillates heavily;
+    # Upgraded SDL v3 (ema_alpha=0.25, min_dwell_after_esc=28, min_dwell_low=14, stepped_cruise=True,
+    # max_backfill_frac=0.10) damps churn dramatically AND steps 4 -> 2 -> 1 cleanly!
+    def _sim_controller(hyst: AsymmetricHysteresisController, *, steps: int = 200) -> tuple[int, list[int]]:
+        hyst.reset(initial_k=4)
+        switches = 0
+        ks: list[int] = []
+        prev_k = 4
+        for i in range(steps):
+            # 12-token low / 12-token borderline-high wave
+            high = (i // 12) % 2 == 1
+            pg1 = 0.80 if high else 0.10
+            pq4 = 0.60 if high else 0.05
+            dec = hyst.step(p_gt1=pg1, p_eq4=pq4, fsm_decision=unpinned, cos_h37_3_4=1.0)
+            if dec.target_k != prev_k:
+                switches += 1
+                if dec.target_k > prev_k:
+                    hyst.record_backfill(12)
+                prev_k = dec.target_k
+            ks.append(dec.target_k)
+        return switches, ks
+
+    legacy = AsymmetricHysteresisController(
+        d_min=8, tau_up=0.50, tau_gt1=0.70, allow_k2=True, esc_confirm=2,
+        tau_down=0.35, tau_down_gt1=0.45, cos_converge_min=0.0, deesc_floor_k=1,
+    )
+    v3 = AsymmetricHysteresisController(
+        d_min=8, tau_up=0.50, tau_gt1=0.70, allow_k2=True, esc_confirm=2,
+        tau_down=0.35, tau_down_gt1=0.45, ema_alpha=0.25, tau_fast_up=0.95,
+        min_dwell_after_esc=28, min_dwell_low=14, stepped_cruise=True,
+        max_backfill_frac=0.10, cos_converge_min=0.0, deesc_floor_k=1,
+    )
+    sw_leg, _ = _sim_controller(legacy)
+    sw_v3, ks_v3 = _sim_controller(v3)
+    assert sw_v3 < sw_leg, f"Expected v3 switches ({sw_v3}) < legacy switches ({sw_leg})"
+
+    # Verify stepped 4 -> 2 -> 1 cruise & 1-step tau_fast_up bypass!
+    v3.reset(initial_k=4)
+    seen_ks = [4]
+    for _ in range(30):
+        d = v3.step(p_gt1=0.05, p_eq4=0.02, fsm_decision=unpinned, cos_h37_3_4=1.0)
+        if d.target_k != seen_ks[-1]:
+            seen_ks.append(d.target_k)
+    assert seen_ks == [4, 2, 1], f"Expected stepped 4->2->1 cruise, got {seen_ks}"
+    # Immediate 1-step escalation on high-confidence spike >= tau_fast_up (even with dwell < min_dwell_low)
+    d_spike = v3.step(p_gt1=0.98, p_eq4=0.97, fsm_decision=unpinned, cos_h37_3_4=1.0)
+    assert d_spike.target_k == 4 and d_spike.action == "escalate"
+
+    # B. BatchedSDLEngine fast-path: arming Mode B grace & no-ops MUST NOT rebuild _batched_cache!
+    model = _build_mini_dory2(device="cpu", dtype=torch.float32, seed=515, hidden_size=64, vocab_size=128)
+    beng = BatchedSDLEngine(model, m_wy=16, ring_capacity=128)
+    beng.prefill_stream("r0", [1, 2, 3, 4], initial_k=4, deesc_mode="mode_b")
+    beng.prefill_stream("r1", [5, 6, 7, 8], initial_k=1, deesc_mode="mode_b")
+    beng.step_batch({"r0": 9, "r1": 10}, enable_mode_b_fallback=False, enable_maintenance_flush=False)
+    rebuilds_before = beng.cache_rebuild_count
+    # No-op escalate (already K=4), no-op deescalate (already K=1), and arming Mode B grace on r0
+    beng.escalate_stream("r0", target_k=4)
+    beng.deescalate_stream("r1", after_think_close=True, force_immediate=False)
+    g_res = beng.deescalate_stream("r0", after_think_close=True, force_immediate=False)
+    assert g_res["deescalated"] is False and g_res["reason"] == "conv1d_grace_window"
+    assert beng._batched_cache is not None
+    assert beng._cache_dirty is False
+    beng.step_batch({"r0": 11, "r1": 12}, enable_mode_b_fallback=False, enable_maintenance_flush=False)
+    assert beng.cache_rebuild_count == rebuilds_before
+
+    # C. run_benchmark_suite(--baseline-json) reuses saved fixed_k4 without re-running it & logs telemetry
+    class _MiniTok:
+        eos_token_id = 2
+
+        def encode(self, s: str, add_special_tokens: bool = False) -> list[int]:
+            return [10, 11, 12, 13, 14]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            return "def f(): return 1"
+
+    base_path = tmp_path / "baseline.json"
+    base_path.write_text(
+        json.dumps(
+            {
+                "modes": {
+                    "fixed_k4": {
+                        "pass_at_1": 0.5,
+                        "n_passed": 1,
+                        "n_tasks": 2,
+                        "total_generated_tokens": 12,
+                        "mean_tokens": 6.0,
+                        "total_wall_clock_s": 10.0,
+                        "mean_effective_k": 4.0,
+                        "nan_count": 0,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    rep = run_benchmark_suite(
+        model,
+        _MiniTok(),
+        modes=("sdl_hybrid_v1",),
+        tasks=[{"task_id": "T/1", "prompt": "hi"}, {"task_id": "T/2", "prompt": "yo"}],
+        run_needle_check=False,
+        grade_code=False,
+        debug_step_limit=4,
+        batch_size=2,
+        baseline_json=base_path,
+    )
+    assert "fixed_k4" in rep["modes"] and "sdl_hybrid_v1" in rep["modes"]
+    h_rep = rep["modes"]["sdl_hybrid_v1"]
+    assert h_rep["wall_speedup_vs_k4"] > 0.0
+    assert "cache_rebuilds" in h_rep and h_rep["cache_rebuilds"] >= 1
+    assert "backfill_wall_s" in h_rep and "rebuild_wall_s" in h_rep
+
