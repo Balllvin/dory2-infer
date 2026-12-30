@@ -24,6 +24,9 @@ static void usage(const char *prog) {
         "  --router <path.d2rt>     D2RT v1 (EMA) or v3 (CORN Multi-Scale) binary for dynamic loops\n"
         "  --router-tau-12 <f>      Override router K=1->K=2 threshold (default from .d2rt)\n"
         "  --router-tau-24 <f>      Override router K=2->K=4 threshold (default from .d2rt)\n"
+        "  --sdl-mode <mode>        Per-token SDL post-</think> mode: off | hybrid_k2 | hybrid_k1 (default: off)\n"
+        "  --sdl-probe <path.d2sp>  Optional .d2sp v1 dual-tap SDL trigger probe binary\n"
+        "  --sdl-think-close-id <n> Override </think> token ID (default: auto-detect from tokenizer)\n"
         "  --kv-mode <mode>         per_loop | last_loop | asym_loop (default: per_loop)\n"
         "  --kv-quant <q>           fp16 | q8_0 | q4_0 | nvfp4 (default: fp16)\n"
         "  --asym-sink-tokens <n>   BF16 sink tokens for asym_loop (default: 32)\n"
@@ -133,6 +136,15 @@ int main(int argc, char **argv) {
             cfg.router_tau_12 = (float)atof(argv[++i]);
         } else if (strcmp(a, "--router-tau-24") == 0 && i + 1 < argc) {
             cfg.router_tau_24 = (float)atof(argv[++i]);
+        } else if (strcmp(a, "--sdl-mode") == 0 && i + 1 < argc) {
+            if (!dory2_sdl_parse_mode(argv[++i], &cfg.sdl_mode)) {
+                fprintf(stderr, "Bad --sdl-mode: %s (expected off|hybrid_k2|hybrid_k1)\n", argv[i]);
+                return 1;
+            }
+        } else if (strcmp(a, "--sdl-probe") == 0 && i + 1 < argc) {
+            strncpy(cfg.sdl_probe_path, argv[++i], sizeof(cfg.sdl_probe_path) - 1u);
+        } else if (strcmp(a, "--sdl-think-close-id") == 0 && i + 1 < argc) {
+            cfg.sdl_think_close_id = (int32_t)strtol(argv[++i], NULL, 10);
         } else if (strcmp(a, "--draft-loops") == 0 && i + 1 < argc) cfg.draft_loops = (uint32_t)atoi(argv[++i]);
         else if (strcmp(a, "--spec-tokens") == 0 && i + 1 < argc) { cfg.num_spec_tokens = (uint32_t)atoi(argv[++i]); spec_tokens_explicit = true; }
         else if (strcmp(a, "--asym-sink-tokens") == 0 && i + 1 < argc) cfg.asym_sink_tokens = (uint32_t)strtoul(argv[++i], NULL, 10);

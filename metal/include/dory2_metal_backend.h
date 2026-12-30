@@ -7,6 +7,7 @@
 #include "dory2_model_pack.h"
 #include "dory2_quant.h"
 #include "dory2_spec.h"
+#include "dory2_sdl_probe.h"
 #include "dory2_metal.h"
 
 #ifdef __cplusplus
@@ -56,8 +57,11 @@ typedef struct dory2_mac_cfg {
     float                loopcd_omega;     /* contrast weight when enabled */
     char                 router_path[1024];/* Path to .d2rt ContextEMADory2Router binary */
     bool                 dynamic_loops;    /* True when --loops dynamic */
-    float                router_tau_12;    /* <= 0 = use .d2rt header default */
-    float                router_tau_24;    /* <= 0 = use .d2rt header default */
+    float                router_tau_12;       /* <= 0 = use .d2rt header default */
+    float                router_tau_24;       /* <= 0 = use .d2rt header default */
+    dory2_sdl_mode_t     sdl_mode;            /* off | hybrid_k2 | hybrid_k1 */
+    char                 sdl_probe_path[1024];/* Optional .d2sp dual-tap trigger probe */
+    int32_t              sdl_think_close_id;  /* < 0 = auto-detect </think> from tokenizer */
 } dory2_mac_cfg_t;
 
 typedef struct dory2_mac_backend dory2_mac_backend_t;

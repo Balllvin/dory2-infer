@@ -216,6 +216,8 @@ struct dory2_mac_backend {
     uint32_t              n_loras;
     int32_t               default_lora_id; /* -1 = base model, else index of "default" adapter */
     dory2_router_t       *router;
+    dory2_sdl_probe_t    *sdl_probe;
+    dory2_token_t         sdl_think_close_id;
     dory2_ngram_ctx_t    *ngram;
     dory2_spec_metrics_t  spec_metrics;
     dory2_spec_ctrl_t     spec_ctrl;
@@ -444,6 +446,8 @@ void dory2_mac_cfg_default(dory2_mac_cfg_t *cfg) {
     cfg->enable_singleflight = true;
     cfg->canary_check       = false;
     cfg->gdp_state_bf16     = false;
+    cfg->sdl_mode           = DORY2_SDL_OFF;
+    cfg->sdl_think_close_id = -1;
 }
 
 void dory2_mac_init_default_geom(dory2_geom_t *g) {
@@ -3607,6 +3611,143 @@ static void reset_gdp_slot(dory2_mac_backend_t *b, uint32_t slot_id) {
     if (b->gdp_conv) memset((uint8_t *)dory2_metal_buf_ptr(b->gdp_conv) + (size_t)slot_id * conv_sz, 0, conv_sz);
 }
 
+/* Deep-Anchor State Transfer for Post-</think> SDL De-Escalation (caller holds b->mu, GPU idle):
+ *   - target_loops == 2 (hybrid_k2 / Mode C Deep-Anchor K=2): copies Pass 3 -> Pass 1 on Core
+ *     GDP (ssm + conv) and Attention KV slots so (0, 3) -> (0, 1) preserves the Pass-3 anchor.
+ *   - target_loops == 1 (hybrid_k1 / Mode B a=4 + 3-tok grace): copies Pass 3 -> Pass 0 on Core
+ *     GDP (ssm + conv) and Attention KV slots so slot 0 preserves the Pass-3 anchor.
+ *   - In DORY2_KV_LAST_LOOP, Attention KV has a single recurrent slot that already holds Pass 3. */
+static void sdl_transfer_deep_anchor(dory2_mac_backend_t *b, uint32_t slot_id, int32_t lora_id, uint32_t target_loops) {
+    if (!b || b->offloaded || b->cfg.loops < 4u) return;
+    if (target_loops != 1u && target_loops != 2u) return;
+    const uint32_t src_loop = 3u;
+    const uint32_t dst_loop = (target_loops == 2u) ? 1u : 0u;
+
+    /* 1. Core GDP SSM + conv state transfer (always per-loop across all KV modes) */
+    const uint32_t g_in  = b->geom.n_linear_input;
+    const uint32_t g_rec = b->geom.n_linear_recurrent;
+    if (g_rec > 0u && g_in + (src_loop + 1u) * g_rec <= b->gdp_n_slots) {
+        const size_t ssm_lb   = gdp_ssm_layer_bytes(b);
+        const size_t conv_lb  = gdp_conv_layer_bytes();
+        const size_t ssm_slot = (size_t)slot_id * b->gdp_n_slots * ssm_lb;
+        const size_t cv_slot  = (size_t)slot_id * b->gdp_n_slots * conv_lb;
+        const size_t src_g    = (size_t)(g_in + src_loop * g_rec);
+        const size_t dst_g    = (size_t)(g_in + dst_loop * g_rec);
+        if (b->gdp_ssm) {
+            uint8_t *base = (uint8_t *)dory2_metal_buf_ptr(b->gdp_ssm) + ssm_slot;
+            memcpy(base + dst_g * ssm_lb, base + src_g * ssm_lb, (size_t)g_rec * ssm_lb);
+        }
+        if (b->gdp_conv) {
+            uint8_t *base = (uint8_t *)dory2_metal_buf_ptr(b->gdp_conv) + cv_slot;
+            memcpy(base + dst_g * conv_lb, base + src_g * conv_lb, (size_t)g_rec * conv_lb);
+        }
+    }
+
+    /* 2. Attention KV transfer (LAST_LOOP already holds Pass 3 in its single recurrent slot!) */
+    const uint32_t a_in  = b->geom.n_full_input;
+    const uint32_t a_rec = b->geom.n_full_recurrent;
+    if (b->cfg.kv_mode == DORY2_KV_PER_LOOP && a_rec > 0u && a_in + (src_loop + 1u) * a_rec <= b->kv_n_slots) {
+        const uint32_t bt = b->cfg.block_tokens;
+        const uint32_t nk = b->geom.n_kv_heads;
+        const size_t d_bph = (b->cfg.kv_quant == DORY2_KV_FP16) ? 256u
+                           : ((b->cfg.kv_quant == DORY2_KV_Q8_0) ? 128u : 64u);
+        const size_t s_bph = (b->cfg.kv_quant == DORY2_KV_FP16) ? 0u : 8u;
+        const size_t slot_heads = (size_t)bt * nk;
+        const size_t blk_heads  = (size_t)b->kv_n_slots * slot_heads;
+        const size_t src_kv = (size_t)(a_in + src_loop * a_rec);
+        const size_t dst_kv = (size_t)(a_in + dst_loop * a_rec);
+        uint8_t *kd = b->k_data ? (uint8_t *)dory2_metal_buf_ptr(b->k_data) : NULL;
+        uint8_t *vd = b->v_data ? (uint8_t *)dory2_metal_buf_ptr(b->v_data) : NULL;
+        uint8_t *ks = (s_bph && b->k_scales) ? (uint8_t *)dory2_metal_buf_ptr(b->k_scales) : NULL;
+        uint8_t *vs = (s_bph && b->v_scales) ? (uint8_t *)dory2_metal_buf_ptr(b->v_scales) : NULL;
+
+        uint32_t n_blks = 0u;
+        const uint32_t *blks = dory2_kv_pool_slot_blocks(b->kv_pool, slot_id, &n_blks);
+        if (blks && kd && vd) {
+            for (uint32_t bi = 0u; bi < n_blks; ++bi) {
+                uint32_t pblk = blks[bi];
+                if (dory2_kv_pool_block_refcount(b->kv_pool, pblk) > 1u) {
+                    uint32_t sb = 0u, db = 0u;
+                    if (dory2_kv_pool_cow_ensure_unique(b->kv_pool, slot_id, (dory2_pos_t)(bi * bt), 1u, &sb, &db) == DORY2_OK &&
+                        sb != db) {
+                        memcpy(kd + (size_t)db * blk_heads * d_bph, kd + (size_t)sb * blk_heads * d_bph, blk_heads * d_bph);
+                        memcpy(vd + (size_t)db * blk_heads * d_bph, vd + (size_t)sb * blk_heads * d_bph, blk_heads * d_bph);
+                        if (ks && vs) {
+                            memcpy(ks + (size_t)db * blk_heads * s_bph, ks + (size_t)sb * blk_heads * s_bph, blk_heads * s_bph);
+                            memcpy(vs + (size_t)db * blk_heads * s_bph, vs + (size_t)sb * blk_heads * s_bph, blk_heads * s_bph);
+                        }
+                    }
+                    blks = dory2_kv_pool_slot_blocks(b->kv_pool, slot_id, &n_blks);
+                    if (!blks || bi >= n_blks) break;
+                    pblk = blks[bi];
+                }
+                const size_t base_h = (size_t)pblk * blk_heads;
+                const size_t src_h  = base_h + src_kv * slot_heads;
+                const size_t dst_h  = base_h + dst_kv * slot_heads;
+                const size_t copy_h = (size_t)a_rec * slot_heads;
+                memcpy(kd + dst_h * d_bph, kd + src_h * d_bph, copy_h * d_bph);
+                memcpy(vd + dst_h * d_bph, vd + src_h * d_bph, copy_h * d_bph);
+                if (ks && vs) {
+                    memcpy(ks + dst_h * s_bph, ks + src_h * s_bph, copy_h * s_bph);
+                    memcpy(vs + dst_h * s_bph, vs + src_h * s_bph, copy_h * s_bph);
+                }
+            }
+        }
+    } else if (b->cfg.kv_mode == DORY2_KV_ASYM_LOOP && target_loops == 2u && a_rec > 0u &&
+               3u * a_rec <= b->q4_kv_n_slots) {
+        /* Copy Q4_0 tier loop 3 (2*a_rec) -> loop 1 (0*a_rec) in paged tail + BF16 sink slab */
+        const uint32_t bt = b->cfg.block_tokens;
+        const uint32_t nk = b->geom.n_kv_heads;
+        const size_t d_bph = 64u, s_bph = 8u;
+        const size_t slot_heads = (size_t)bt * nk;
+        const size_t blk_heads  = (size_t)b->q4_kv_n_slots * slot_heads;
+        uint8_t *kd = b->k_data ? (uint8_t *)dory2_metal_buf_ptr(b->k_data) : NULL;
+        uint8_t *vd = b->v_data ? (uint8_t *)dory2_metal_buf_ptr(b->v_data) : NULL;
+        uint8_t *ks = b->k_scales ? (uint8_t *)dory2_metal_buf_ptr(b->k_scales) : NULL;
+        uint8_t *vs = b->v_scales ? (uint8_t *)dory2_metal_buf_ptr(b->v_scales) : NULL;
+        uint32_t n_blks = 0u;
+        const uint32_t *blks = dory2_kv_pool_slot_blocks(b->kv_pool, slot_id, &n_blks);
+        if (blks && kd && vd && ks && vs) {
+            for (uint32_t bi = 0u; bi < n_blks; ++bi) {
+                uint32_t pblk = blks[bi];
+                if (dory2_kv_pool_block_refcount(b->kv_pool, pblk) > 1u) {
+                    uint32_t sb = 0u, db = 0u;
+                    if (dory2_kv_pool_cow_ensure_unique(b->kv_pool, slot_id, (dory2_pos_t)(bi * bt), 1u, &sb, &db) == DORY2_OK &&
+                        sb != db) {
+                        memcpy(kd + (size_t)db * blk_heads * d_bph, kd + (size_t)sb * blk_heads * d_bph, blk_heads * d_bph);
+                        memcpy(vd + (size_t)db * blk_heads * d_bph, vd + (size_t)sb * blk_heads * d_bph, blk_heads * d_bph);
+                        memcpy(ks + (size_t)db * blk_heads * s_bph, ks + (size_t)sb * blk_heads * s_bph, blk_heads * s_bph);
+                        memcpy(vs + (size_t)db * blk_heads * s_bph, vs + (size_t)sb * blk_heads * s_bph, blk_heads * s_bph);
+                    }
+                    blks = dory2_kv_pool_slot_blocks(b->kv_pool, slot_id, &n_blks);
+                    if (!blks || bi >= n_blks) break;
+                    pblk = blks[bi];
+                }
+                const size_t base_h = (size_t)pblk * blk_heads;
+                const size_t src_h  = base_h + (size_t)(2u * a_rec) * slot_heads;
+                const size_t dst_h  = base_h;
+                const size_t copy_h = (size_t)a_rec * slot_heads;
+                memcpy(kd + dst_h * d_bph, kd + src_h * d_bph, copy_h * d_bph);
+                memcpy(vd + dst_h * d_bph, vd + src_h * d_bph, copy_h * d_bph);
+                memcpy(ks + dst_h * s_bph, ks + src_h * s_bph, copy_h * s_bph);
+                memcpy(vs + dst_h * s_bph, vs + src_h * s_bph, copy_h * s_bph);
+            }
+        }
+        if (b->k_sink_bf16 && b->v_sink_bf16 && b->cfg.asym_sink_tokens > 0u) {
+            const size_t per_slot_sink = (size_t)b->cfg.asym_sink_tokens * nk * b->geom.head_dim * 2u;
+            const size_t sink_slab = (size_t)b->q4_kv_n_slots * per_slot_sink;
+            uint8_t *ksb = (uint8_t *)dory2_metal_buf_ptr(b->k_sink_bf16) + (size_t)slot_id * sink_slab;
+            uint8_t *vsb = (uint8_t *)dory2_metal_buf_ptr(b->v_sink_bf16) + (size_t)slot_id * sink_slab;
+            memcpy(ksb, ksb + (size_t)(2u * a_rec) * per_slot_sink, (size_t)a_rec * per_slot_sink);
+            memcpy(vsb, vsb + (size_t)(2u * a_rec) * per_slot_sink, (size_t)a_rec * per_slot_sink);
+        }
+    }
+
+    /* Isolate post-</think> deep-anchored KV radix namespace from pure-uniform K=2/K=1 caches */
+    dory2_kv_pool_set_slot_namespace(b->kv_pool, slot_id,
+                                     slot_ns_hash(b, lora_id, target_loops) ^ UINT64_C(0x5D1A4C0200000001));
+}
+
 static dory2_hash128_t prefix_snap_key(const dory2_mac_backend_t *b, const dory2_token_t *toks,
                                        uint32_t len, uint32_t loops, int32_t lora_id) {
     uint64_t seed = b->model_compat_hash
@@ -4176,6 +4317,8 @@ typedef struct d2_batch_slot {
     dory2_sampling_cfg_t sc;
     dory2_token_t       *hist;
     d2_sched_req_t      *sr;
+    dory2_sdl_slot_state_t sdl;
+    uint32_t             sdl_pending_transfer;
 } d2_batch_slot_t;
 
 static void sched_finish_req(d2_sched_req_t *sr, dory2_status_t st) {
@@ -4359,6 +4502,8 @@ static void *sched_worker_main(void *arg) {
             sl->sr = sr;
             sl->prompt_len = (uint32_t)sr->req->prompt_len;
             sl->sf_idx = -1;
+            dory2_sdl_slot_init(&sl->sdl, b->cfg.sdl_mode, b->sdl_think_close_id);
+            sl->sdl_pending_transfer = 0u;
             sl->prefilling = true;
             sl->t_pf0 = dory2_now_ms();
             if (!sl->hist) { sched_finish_req(sr, DORY2_ERR_NOMEM); continue; }
@@ -4789,6 +4934,8 @@ static void *sched_worker_main(void *arg) {
                         continue;
                     }
                     sl->hist[sl->n_gen++] = sl->cur;
+                    uint32_t sdl_drop = dory2_sdl_slot_on_token(&sl->sdl, sl->cur, &sl->loops);
+                    if (sdl_drop > 0u) sl->sdl_pending_transfer = sdl_drop;
                     bool is_eos = dory2_geom_is_eos(&b->geom, sl->cur);
                     size_t lp = 0u, lr = 0u;
                     bool is_loop = dory2_detect_repetition_loop(sl->hist, sl->n_gen, &lp, &lr);
@@ -4801,6 +4948,7 @@ static void *sched_worker_main(void *arg) {
                 if (finish) {
                     sr->out_stats->completion_tokens = sl->n_gen;
                     sr->out_stats->decode_s = (dory2_now_ms() - sl->t_dec0) * 1e-3;
+                    dory2_sdl_slot_fill_stats(&sl->sdl, sr->out_stats);
                     dory2_metrics_req_exit(b->metrics);
                     pthread_mutex_lock(&b->mu);
                     dory2_kv_pool_release_slot(b->kv_pool, sl->slot_id);
@@ -4853,6 +5001,11 @@ static void *sched_worker_main(void *arg) {
         pthread_mutex_lock(&b->mu);
         dory2_status_t st = b->offloaded ? DORY2_ERR_OFFLOADED : DORY2_OK;
         for (uint32_t g = 0u; st == DORY2_OK && g < n_act; ++g) {
+            d2_batch_slot_t *sl = &slots[grp_idx[g]];
+            if (sl->sdl_pending_transfer > 0u) {
+                sdl_transfer_deep_anchor(b, sl->slot_id, sl->lora_id, sl->sdl_pending_transfer);
+                sl->sdl_pending_transfer = 0u;
+            }
             st = dory2_kv_pool_alloc_range(b->kv_pool, grp_sids[g], grp_pos[g], 1u);
         }
         if (st == DORY2_OK) {
@@ -5148,6 +5301,27 @@ dory2_status_t dory2_mac_backend_init(dory2_mac_backend_t **out, const dory2_mac
 
     b->model_compat_hash = dory2_hash128_bytes(b->cfg.model_path, strlen(b->cfg.model_path), UINT64_C(0xD0220001)).lo;
 
+    if (b->cfg.sdl_probe_path[0]) {
+        st = dory2_sdl_probe_load(&b->sdl_probe, b->cfg.sdl_probe_path);
+        if (st != DORY2_OK) {
+            fprintf(stderr, "[dory2_mac] failed to open --sdl-probe %s: %s\n",
+                    b->cfg.sdl_probe_path, dory2_status_str(st));
+            goto fail;
+        }
+        const dory2_d2sp_header_t *sh = dory2_sdl_probe_header(b->sdl_probe);
+        if (!sh || sh->hidden_size != b->geom.hidden_size) {
+            fprintf(stderr, "[dory2_mac] sdl-probe hidden_size=%u != model hidden_size=%u\n",
+                    sh ? sh->hidden_size : 0u, b->geom.hidden_size);
+            st = DORY2_ERR_FORMAT;
+            goto fail;
+        }
+        fprintf(stderr, "[dory2_mac] loaded SDL probe (.d2sp v%u): H=%u R=%u M=%u dtype=%s tau=(%.3f,%.3f) alpha=%.4f cert=%d\n",
+                (unsigned)sh->version, sh->hidden_size, sh->rank, sh->mlp_hidden,
+                (sh->dtype_code == DORY2_SDL_PROBE_DTYPE_FP32) ? "fp32" : "fp16",
+                (double)sh->tau_1, (double)sh->tau_2, (double)sh->alpha,
+                dory2_sdl_probe_is_certified(b->sdl_probe) ? 1 : 0);
+    }
+
     /* Tokenizer init */
     if (b->pf) {
         const void *tj = NULL, *ct = NULL;
@@ -5175,6 +5349,18 @@ dory2_status_t dory2_mac_backend_init(dory2_mac_backend_t **out, const dory2_mac
         }
     }
     if (st != DORY2_OK) goto fail;
+
+    /* Resolve </think> token ID for per-token SDL post-</think> de-escalation */
+    b->sdl_think_close_id = (dory2_token_t)DORY2_TOK_THINK_END;
+    if (b->cfg.sdl_think_close_id >= 0) {
+        b->sdl_think_close_id = (dory2_token_t)b->cfg.sdl_think_close_id;
+    } else if (b->tok) {
+        dory2_token_t tids[4];
+        size_t ntid = 0u;
+        if (dory2_tokenizer_encode(b->tok, "</think>", 8u, false, tids, 4u, &ntid) == DORY2_OK && ntid == 1u) {
+            b->sdl_think_close_id = tids[0];
+        }
+    }
 
     /* Auto-load .d2pk KV rotation / offline folding / asym sink / k-bias metadata */
     const void *tlv_rot_signs = NULL;
@@ -5247,8 +5433,9 @@ dory2_status_t dory2_mac_backend_init(dory2_mac_backend_t **out, const dory2_mac
                        ? (b->cfg.l2_cache_bytes / 2u) : (256ULL * 1024ULL * 1024ULL);
     if (b->snap_ram_budget > 1024ULL * 1024ULL * 1024ULL) b->snap_ram_budget = 1024ULL * 1024ULL * 1024ULL;
     refresh_host_metrics(b);
-    fprintf(stderr, "[dory2_mac] Ready: %s | loops=%u kv=%s/%s(sink=%u) rot=%d(off=%d) loras=%u spec=%s max_ctx=%u max_slots=%u max_prefill_m=%u weights=%.2f MiB\n",
+    fprintf(stderr, "[dory2_mac] Ready: %s | loops=%u sdl=%s(think_end=%d) kv=%s/%s(sink=%u) rot=%d(off=%d) loras=%u spec=%s max_ctx=%u max_slots=%u max_prefill_m=%u weights=%.2f MiB\n",
             dory2_metal_caps(b->metal)->device_name, b->cfg.loops,
+            dory2_sdl_mode_name(b->cfg.sdl_mode), (int)b->sdl_think_close_id,
             (b->cfg.kv_mode == DORY2_KV_LAST_LOOP) ? "last_loop" : (b->cfg.kv_mode == DORY2_KV_ASYM_LOOP ? "asym_loop" : "per_loop"),
             (b->cfg.kv_quant == DORY2_KV_Q4_0) ? "q4_0" : (b->cfg.kv_quant == DORY2_KV_Q8_0 ? "q8_0" : (b->cfg.kv_quant == DORY2_KV_NVFP4 ? "nvfp4" : "fp16")),
             b->cfg.asym_sink_tokens, b->cfg.kv_rot ? 1 : 0, b->kv_rot_offline ? 1 : 0,
@@ -5300,6 +5487,7 @@ void dory2_mac_backend_destroy(dory2_mac_backend_t *b) {
         if (b->loras[i]) { dory2_lora_close(b->loras[i]); b->loras[i] = NULL; }
     }
     if (b->router) dory2_router_close(b->router);
+    if (b->sdl_probe) dory2_sdl_probe_free(b->sdl_probe);
     if (b->kv_pool) dory2_kv_pool_destroy(b->kv_pool);
     dory2_kv_rot_free(&b->kv_rot);
     if (b->tok) dory2_tokenizer_destroy(b->tok);
@@ -5591,6 +5779,8 @@ static dory2_status_t op_generate(void *ctx, const dory2_gen_request_t *req,
     int32_t draft_synced_pos = p_base;
     uint32_t n_gen = 0u;
     out_stats->finish_reason = "length";
+    dory2_sdl_slot_state_t sdl_st;
+    dory2_sdl_slot_init(&sdl_st, b->cfg.sdl_mode, b->sdl_think_close_id);
 
     bool greedy = (sc.temperature <= 0.0f);
     float first_prob = 0.0f;
@@ -5604,6 +5794,7 @@ static dory2_status_t op_generate(void *ctx, const dory2_gen_request_t *req,
             break;
         }
         hist[n_gen++] = cur;
+        uint32_t sdl_drop = dory2_sdl_slot_on_token(&sdl_st, cur, &loops);
         if (b->ngram) (void)dory2_ngram_ingest(b->ngram, 0u, &cur, 1u, false);
         bool is_eos = dory2_geom_is_eos(&b->geom, cur);
         size_t lp = 0u, lr = 0u;
@@ -5612,6 +5803,10 @@ static dory2_status_t op_generate(void *ctx, const dory2_gen_request_t *req,
         if (on_token && !on_token(cb_ctx, &ev)) { out_stats->finish_reason = "cancelled"; break; }
         if (is_eos) { out_stats->finish_reason = "stop"; break; }
         if (is_loop) { out_stats->finish_reason = "loop_stop"; dory2_metrics_record_loop_stop(b->metrics); break; }
+        if (sdl_drop > 0u) {
+            sdl_transfer_deep_anchor(b, 0u, lora_id, sdl_drop);
+            slot_use_loop_draft = false; /* Direct K=2 / K=1 decode post-</think> */
+        }
 
         /* Speculative loop_draft / ngram path (reuses persistent v_logits buffer!) */
         if (slot_use_loop_draft ||
@@ -5776,6 +5971,11 @@ static dory2_status_t op_generate(void *ctx, const dory2_gen_request_t *req,
                     for (uint32_t ai = 0u; ai < vo.n_accepted; ++ai) {
                         dory2_token_t at = vo.emitted[ai];
                         hist[n_gen++] = at;
+                        uint32_t a_drop = dory2_sdl_slot_on_token(&sdl_st, at, &loops);
+                        if (a_drop > 0u) {
+                            sdl_transfer_deep_anchor(b, 0u, lora_id, a_drop);
+                            slot_use_loop_draft = false;
+                        }
                         if (b->ngram) (void)dory2_ngram_ingest(b->ngram, 0u, &at, 1u, false);
                         bool aeos = dory2_geom_is_eos(&b->geom, at);
                         bool aloop = dory2_detect_repetition_loop(hist, n_gen, &lp, &lr);
@@ -5819,6 +6019,7 @@ done_gen:;
     double dec_s = (dory2_now_ms() - t_dec0) * 1e-3;
     out_stats->completion_tokens = n_gen;
     out_stats->decode_s = dec_s;
+    dory2_sdl_slot_fill_stats(&sdl_st, out_stats);
     dory2_metrics_record_decode(b->metrics, n_gen, dec_s);
     dory2_metrics_record_decode_prio(b->metrics, req->priority, n_gen);
     if (b->cfg.spec_method != DORY2_SPEC_NONE) {
@@ -6169,6 +6370,8 @@ dory2_status_t dory2_mac_generate_batch(dory2_mac_backend_t *b, const dory2_gen_
         sl->pos = (int32_t)reqs[i].prompt_len;
         sl->t_dec0 = dory2_now_ms();
         sl->active = true;
+        dory2_sdl_slot_init(&sl->sdl, b->cfg.sdl_mode, b->sdl_think_close_id);
+        sl->sdl_pending_transfer = 0u;
     }
 
     size_t rr_cursor = 0u;
@@ -6212,6 +6415,8 @@ dory2_status_t dory2_mac_generate_batch(dory2_mac_backend_t *b, const dory2_gen_
                 continue;
             }
             sl->hist[sl->n_gen++] = sl->cur;
+            uint32_t sdl_drop = dory2_sdl_slot_on_token(&sl->sdl, sl->cur, &sl->loops);
+            if (sdl_drop > 0u) sl->sdl_pending_transfer = sdl_drop;
             bool is_eos = dory2_geom_is_eos(&b->geom, sl->cur);
             size_t lp = 0u, lr = 0u;
             bool is_loop = dory2_detect_repetition_loop(sl->hist, sl->n_gen, &lp, &lr);
@@ -6223,12 +6428,17 @@ dory2_status_t dory2_mac_generate_batch(dory2_mac_backend_t *b, const dory2_gen_
             if (!sl->active) {
                 sl->sr->out_stats->completion_tokens = sl->n_gen;
                 sl->sr->out_stats->decode_s = (dory2_now_ms() - sl->t_dec0) * 1e-3;
+                dory2_sdl_slot_fill_stats(&sl->sdl, sl->sr->out_stats);
                 dory2_kv_pool_release_slot(b->kv_pool, sl->slot_id);
                 if (sl->sr->req->on_done) sl->sr->req->on_done(sl->sr->req->on_done_ctx, DORY2_OK, sl->sr->out_stats);
                 continue;
             }
             if (!has_grp_lora) { has_grp_lora = true; grp_lora = sl->lora_id; }
             if (sl->lora_id == grp_lora && n_act < LM) {
+                if (sl->sdl_pending_transfer > 0u) {
+                    sdl_transfer_deep_anchor(b, sl->slot_id, sl->lora_id, sl->sdl_pending_transfer);
+                    sl->sdl_pending_transfer = 0u;
+                }
                 st = dory2_kv_pool_alloc_range(b->kv_pool, sl->slot_id, sl->pos, 1u);
                 if (st != DORY2_OK) goto cleanup;
                 grp_idx[n_act] = (uint32_t)i; grp_toks[n_act] = sl->cur; grp_pos[n_act] = sl->pos;

@@ -421,3 +421,89 @@ dory2_status_t dory2_sdl_probe_eval_batch(
     }
     return DORY2_OK;
 }
+
+bool dory2_sdl_parse_mode(const char *s, dory2_sdl_mode_t *out) {
+    if (!s || !out) return false;
+    if (strcmp(s, "off") == 0 || strcmp(s, "none") == 0) {
+        *out = DORY2_SDL_OFF;
+        return true;
+    }
+    if (strcmp(s, "hybrid_k2") == 0 || strcmp(s, "mode_c_k2") == 0) {
+        *out = DORY2_SDL_HYBRID_K2;
+        return true;
+    }
+    if (strcmp(s, "hybrid_k1") == 0 || strcmp(s, "mode_b") == 0) {
+        *out = DORY2_SDL_HYBRID_K1;
+        return true;
+    }
+    return false;
+}
+
+const char *dory2_sdl_mode_name(dory2_sdl_mode_t mode) {
+    switch (mode) {
+        case DORY2_SDL_HYBRID_K2: return "hybrid_k2";
+        case DORY2_SDL_HYBRID_K1: return "hybrid_k1";
+        default:                  return "off";
+    }
+}
+
+void dory2_sdl_slot_init(dory2_sdl_slot_state_t *st, dory2_sdl_mode_t mode, dory2_token_t think_close_id) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->mode = mode;
+    st->think_close_id = think_close_id;
+    st->grace_tokens = (mode == DORY2_SDL_HYBRID_K1) ? DORY2_SDL_HYBRID_K1_GRACE_TOKENS : 0u;
+}
+
+uint32_t dory2_sdl_slot_on_token(dory2_sdl_slot_state_t *st, dory2_token_t tok, uint32_t *cur_loops) {
+    if (!st || !cur_loops || st->mode == DORY2_SDL_OFF) return 0u;
+
+    const uint32_t k_used = *cur_loops;
+    st->sum_k += (uint64_t)k_used;
+
+    if (!st->think_closed) {
+        st->think_tokens++;
+        if (tok == st->think_close_id) {
+            st->think_closed = true;
+            if (!st->deescalated && k_used == 4u) {
+                if (st->mode == DORY2_SDL_HYBRID_K2) {
+                    st->deescalated = true;
+                    st->deescalations++;
+                    *cur_loops = 2u;
+                    return 2u;
+                }
+                if (st->mode == DORY2_SDL_HYBRID_K1) {
+                    if (st->grace_tokens == 0u) {
+                        st->deescalated = true;
+                        st->deescalations++;
+                        *cur_loops = 1u;
+                        return 1u;
+                    }
+                    st->grace_rem = st->grace_tokens;
+                }
+            }
+        }
+        return 0u;
+    }
+
+    st->answer_tokens++;
+    if (!st->deescalated && st->mode == DORY2_SDL_HYBRID_K1 && k_used == 4u && st->grace_rem > 0u) {
+        st->grace_rem--;
+        if (st->grace_rem == 0u) {
+            st->deescalated = true;
+            st->deescalations++;
+            *cur_loops = 1u;
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+void dory2_sdl_slot_fill_stats(const dory2_sdl_slot_state_t *st, dory2_gen_stats_t *out_stats) {
+    if (!st || !out_stats || st->mode == DORY2_SDL_OFF) return;
+    out_stats->sdl_mode          = (uint32_t)st->mode;
+    out_stats->sdl_deescalations = st->deescalations;
+    out_stats->sdl_think_tokens  = st->think_tokens;
+    out_stats->sdl_answer_tokens = st->answer_tokens;
+    out_stats->sdl_sum_k         = st->sum_k;
+}

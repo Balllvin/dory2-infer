@@ -7,6 +7,7 @@
 #include "dory2_common.h"
 #include "dory2_config.h"
 #include "dory2_router.h"
+#include "dory2_sdl_probe.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -784,6 +785,19 @@ static void format_extra_usage(const dory2_gen_stats_t *gs, const char *lora_nam
                          gs->routed_loops, (double)gs->router_score);
         if (w > 0 && (size_t)w < cap - pos) pos += (size_t)w;
     }
+    if (gs && gs->sdl_mode != DORY2_SDL_OFF) {
+        double mean_k = (gs->completion_tokens > 0u)
+                      ? ((double)gs->sdl_sum_k / (double)gs->completion_tokens)
+                      : (double)gs->routed_loops;
+        int w = snprintf(buf + pos, cap - pos,
+                         ",\"dory_sdl_mode\":\"%s\",\"dory_sdl_deescalations\":%u,"
+                         "\"dory_sdl_think_tokens\":%u,\"dory_sdl_answer_tokens\":%u,"
+                         "\"dory_sdl_mean_k\":%.4f",
+                         dory2_sdl_mode_name((dory2_sdl_mode_t)gs->sdl_mode),
+                         gs->sdl_deescalations, gs->sdl_think_tokens,
+                         gs->sdl_answer_tokens, mean_k);
+        if (w > 0 && (size_t)w < cap - pos) pos += (size_t)w;
+    }
     if (lora_name && lora_name[0] && pos + 32u < cap) {
         char esc[DORY2_LORA_NAME_MAX * 2u + 8u];
         dory2_json_escape(lora_name, strlen(lora_name), esc, sizeof(esc));
@@ -982,7 +996,7 @@ static void handle_completion(d2_req_job_t *job) {
         char *esc = (char *)malloc(rsz), *resp = (char *)malloc(rsz + 1024u);
         if (esc && resp) {
             dory2_json_escape(sc.acc ? sc.acc : "", sc.acc_len, esc, rsz);
-            char extra_usage[256] = "";
+            char extra_usage[512] = "";
             format_extra_usage(&gs, lora_name, extra_usage, sizeof(extra_usage));
             int rl = snprintf(resp, rsz + 1024u,
                 "{\"id\":\"%s\",\"object\":\"text_completion\",\"model\":\"%s\","
@@ -1285,9 +1299,9 @@ static void handle_chat_or_responses(d2_req_job_t *job, bool is_responses) {
                 free(calls);
             }
             if (!sc.disconnected) {
-                char router_usage[256] = "";
+                char router_usage[512] = "";
                 format_extra_usage(&gs, lora_name, router_usage, sizeof(router_usage));
-                char done_msg[1408];
+                char done_msg[1792];
                 int dl = 0;
                 if (is_responses) {
                     dl = snprintf(done_msg, sizeof(done_msg),
@@ -1333,7 +1347,7 @@ static void handle_chat_or_responses(d2_req_job_t *job, bool is_responses) {
         if (reas && cont && esc_r && esc_c && resp && (n_calls == 0u || tc_json != NULL)) {
             dory2_json_escape(reas, strlen(reas), esc_r, rsz);
             dory2_json_escape(cont, strlen(cont), esc_c, rsz);
-            char router_usage[256] = "";
+            char router_usage[512] = "";
             format_extra_usage(&gs, lora_name, router_usage, sizeof(router_usage));
             int rl = 0;
             if (is_responses) {

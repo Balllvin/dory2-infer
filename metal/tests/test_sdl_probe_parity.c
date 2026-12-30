@@ -382,8 +382,87 @@ static int test_pytorch_fixture_dir(const char *dir) {
     return 0;
 }
 
+static int test_sdl_post_think_controller(void) {
+    dory2_sdl_mode_t m = DORY2_SDL_OFF;
+    CHK(dory2_sdl_parse_mode("off", &m) && m == DORY2_SDL_OFF);
+    CHK(dory2_sdl_parse_mode("hybrid_k2", &m) && m == DORY2_SDL_HYBRID_K2);
+    CHK(dory2_sdl_parse_mode("hybrid_k1", &m) && m == DORY2_SDL_HYBRID_K1);
+    CHK(!dory2_sdl_parse_mode("bogus", &m));
+    CHK(strcmp(dory2_sdl_mode_name(DORY2_SDL_OFF), "off") == 0);
+    CHK(strcmp(dory2_sdl_mode_name(DORY2_SDL_HYBRID_K2), "hybrid_k2") == 0);
+    CHK(strcmp(dory2_sdl_mode_name(DORY2_SDL_HYBRID_K1), "hybrid_k1") == 0);
+
+    const dory2_token_t THINK_END = 13;
+
+    /* 1. hybrid_k2: 4 thinking tokens + </think> -> immediate 4->2 drop, 5 answer tokens @ K=2 (never re-escalates) */
+    {
+        dory2_sdl_slot_state_t st;
+        dory2_sdl_slot_init(&st, DORY2_SDL_HYBRID_K2, THINK_END);
+        uint32_t k = 4u;
+        const dory2_token_t toks[10] = { 100, 101, 102, 103, THINK_END, 200, 201, 202, 203, 204 };
+        uint32_t drops = 0u;
+        for (int i = 0; i < 10; ++i) {
+            uint32_t d = dory2_sdl_slot_on_token(&st, toks[i], &k);
+            if (i < 4) { CHK(d == 0u && k == 4u); }
+            else if (i == 4) { CHK(d == 2u && k == 2u); drops++; }
+            else { CHK(d == 0u && k == 2u); }
+        }
+        CHK(drops == 1u);
+        dory2_gen_stats_t gs;
+        memset(&gs, 0, sizeof(gs));
+        gs.completion_tokens = 10u;
+        dory2_sdl_slot_fill_stats(&st, &gs);
+        CHK(gs.sdl_mode == DORY2_SDL_HYBRID_K2);
+        CHK(gs.sdl_deescalations == 1u);
+        CHK(gs.sdl_think_tokens == 5u);
+        CHK(gs.sdl_answer_tokens == 5u);
+        /* 5 tokens generated @ K=4 + 5 tokens generated @ K=2 = 30 -> mean_k = 3.0 */
+        CHK(gs.sdl_sum_k == 30u);
+    }
+
+    /* 2. hybrid_k1: 3 thinking + </think> + 3 grace answer tokens @ K=4 -> 4->1 drop, 4 answer tokens @ K=1 */
+    {
+        dory2_sdl_slot_state_t st;
+        dory2_sdl_slot_init(&st, DORY2_SDL_HYBRID_K1, THINK_END);
+        uint32_t k = 4u;
+        const dory2_token_t toks[11] = { 10, 11, 12, THINK_END, 20, 21, 22, 23, 24, 25, 26 };
+        for (int i = 0; i < 11; ++i) {
+            uint32_t d = dory2_sdl_slot_on_token(&st, toks[i], &k);
+            if (i < 6) { CHK(d == 0u && k == 4u); }
+            else if (i == 6) { CHK(d == 1u && k == 1u); } /* 3rd post-</think> token completes 3-tok conv1d grace! */
+            else { CHK(d == 0u && k == 1u); }
+        }
+        dory2_gen_stats_t gs;
+        memset(&gs, 0, sizeof(gs));
+        gs.completion_tokens = 11u;
+        dory2_sdl_slot_fill_stats(&st, &gs);
+        CHK(gs.sdl_mode == DORY2_SDL_HYBRID_K1);
+        CHK(gs.sdl_deescalations == 1u);
+        CHK(gs.sdl_think_tokens == 4u);
+        CHK(gs.sdl_answer_tokens == 7u);
+        /* 7 tokens generated @ K=4 (4 think + 3 grace) + 4 tokens generated @ K=1 = 32 */
+        CHK(gs.sdl_sum_k == 32u);
+    }
+
+    /* 3. Non-K=4 slot (e.g. routed K=2) never triggers de-escalation under hybrid_k2 or hybrid_k1 */
+    {
+        dory2_sdl_slot_state_t st;
+        dory2_sdl_slot_init(&st, DORY2_SDL_HYBRID_K1, THINK_END);
+        uint32_t k = 2u;
+        const dory2_token_t toks[6] = { 10, THINK_END, 20, 21, 22, 23 };
+        for (int i = 0; i < 6; ++i) {
+            CHK(dory2_sdl_slot_on_token(&st, toks[i], &k) == 0u && k == 2u);
+        }
+        CHK(st.deescalations == 0u && st.sum_k == 12u);
+    }
+
+    printf("PASS: SDL post-</think> controller (mode parse, hybrid_k2 4->2, hybrid_k1 3-tok grace 4->1, mean_k)\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (test_self_contained_and_tamper() != 0) return 1;
+    if (test_sdl_post_think_controller() != 0) return 1;
     if (argc >= 2 && argv[1] && argv[1][0]) {
         if (test_pytorch_fixture_dir(argv[1]) != 0) return 1;
     }

@@ -53,6 +53,11 @@ typedef struct mock_backend {
     uint32_t last_loops_override;
     uint32_t mock_routed_loops;
     float mock_router_score;
+    uint32_t mock_sdl_mode;
+    uint32_t mock_sdl_deesc;
+    uint32_t mock_sdl_think;
+    uint32_t mock_sdl_ans;
+    uint64_t mock_sdl_sum_k;
     const char *lora_names[DORY2_MAX_LORA_ADAPTERS];
     uint32_t n_loras;
     int32_t last_lora_id;
@@ -93,6 +98,11 @@ static dory2_status_t mock_generate(
         st->routed_loops = mb->mock_routed_loops;
         st->router_score = mb->mock_router_score;
         st->router_used = (mb->mock_routed_loops > 0u);
+        st->sdl_mode = mb->mock_sdl_mode;
+        st->sdl_deescalations = mb->mock_sdl_deesc;
+        st->sdl_think_tokens = mb->mock_sdl_think;
+        st->sdl_answer_tokens = mb->mock_sdl_ans;
+        st->sdl_sum_k = mb->mock_sdl_sum_k;
     }
     return DORY2_OK;
 }
@@ -584,6 +594,46 @@ int main(void) {
         free(resp);
 
         printf("PASS: server multi-adapter LoRA (/v1/models, model:adapter, lora_adapter, :none, default compat, 400 unknown)\n");
+    }
+
+    /* 5. Server SDL telemetry fields in usage JSON (non-stream & stream) */
+    {
+        dory2_token_t seq[16];
+        size_t n = 0u;
+        n += encode_raw_bytes("think", 5u, seq + n);
+        seq[n++] = 257; /* </think> */
+        n += encode_raw_bytes("done", 4u, seq + n);
+        mb.seq = seq;
+        mb.seq_len = n;
+        mb.n_loras = 0u;
+        mb.mock_routed_loops = 4u;
+        mb.mock_router_score = 3.25f;
+        mb.mock_sdl_mode = 1u; /* hybrid_k2 */
+        mb.mock_sdl_deesc = 1u;
+        mb.mock_sdl_think = 6u;
+        mb.mock_sdl_ans = 4u;
+        mb.mock_sdl_sum_k = 32u; /* mean_k = 3.2000 */
+
+        size_t rlen = 0u;
+        char *resp = http_post(cfg.port, "/v1/chat/completions",
+            "{\"model\":\"dory2-unit-test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}", &rlen);
+        CHECK(strstr(resp, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(resp, "\"dory_sdl_mode\":\"hybrid_k2\"") != NULL);
+        CHECK(strstr(resp, "\"dory_sdl_deescalations\":1") != NULL);
+        CHECK(strstr(resp, "\"dory_sdl_think_tokens\":6") != NULL);
+        CHECK(strstr(resp, "\"dory_sdl_answer_tokens\":4") != NULL);
+        CHECK(strstr(resp, "\"dory_sdl_mean_k\":3.2000") != NULL);
+        free(resp);
+
+        resp = http_post(cfg.port, "/v1/chat/completions",
+            "{\"model\":\"dory2-unit-test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}", &rlen);
+        CHECK(strstr(resp, "HTTP/1.1 200 OK") != NULL);
+        CHECK(strstr(resp, "\"dory_sdl_mode\":\"hybrid_k2\"") != NULL);
+        CHECK(strstr(resp, "\"dory_sdl_mean_k\":3.2000") != NULL);
+        free(resp);
+
+        mb.mock_sdl_mode = 0u;
+        printf("PASS: server SDL usage telemetry (dory_sdl_mode, deescalations, think/answer tokens, mean_k)\n");
     }
 
     dory2_server_stop(srv);

@@ -89,6 +89,43 @@ dory2_status_t dory2_sdl_probe_eval_batch(
     float                   *out_p_gt1,    /* [n_tokens] */
     float                   *out_p_eq4     /* [n_tokens] */);
 
+/* --------------------------------------------------------------------------
+ * Per-Token Super Dynamic Looping (SDL) Post-</think> De-Escalation Controller
+ *   - DORY2_SDL_OFF:       disabled
+ *   - DORY2_SDL_HYBRID_K2: Mode C Deep-Anchor K=2 — immediately drops K=4 -> K=2
+ *                          upon emitting </think> (anchor copy (0,3) -> (0,1))
+ *   - DORY2_SDL_HYBRID_K1: Mode B a=4 + 3-token conv1d grace — runs 3 tokens at
+ *                          K=4 after </think>, then drops K=4 -> K=1 (anchor 3 -> 0)
+ * -------------------------------------------------------------------------- */
+
+typedef enum dory2_sdl_mode {
+    DORY2_SDL_OFF       = 0,
+    DORY2_SDL_HYBRID_K2 = 1,
+    DORY2_SDL_HYBRID_K1 = 2
+} dory2_sdl_mode_t;
+
+#define DORY2_SDL_HYBRID_K1_GRACE_TOKENS 3u
+
+bool        dory2_sdl_parse_mode(const char *s, dory2_sdl_mode_t *out);
+const char *dory2_sdl_mode_name(dory2_sdl_mode_t mode);
+
+typedef struct dory2_sdl_slot_state {
+    dory2_sdl_mode_t mode;
+    dory2_token_t    think_close_id;
+    uint32_t         grace_tokens;
+    bool             think_closed;
+    uint32_t         grace_rem;
+    bool             deescalated;
+    uint32_t         deescalations;
+    uint32_t         think_tokens;
+    uint32_t         answer_tokens;
+    uint64_t         sum_k;
+} dory2_sdl_slot_state_t;
+
+void     dory2_sdl_slot_init(dory2_sdl_slot_state_t *st, dory2_sdl_mode_t mode, dory2_token_t think_close_id);
+uint32_t dory2_sdl_slot_on_token(dory2_sdl_slot_state_t *st, dory2_token_t tok, uint32_t *cur_loops);
+void     dory2_sdl_slot_fill_stats(const dory2_sdl_slot_state_t *st, dory2_gen_stats_t *out_stats);
+
 #ifdef __cplusplus
 }
 #endif

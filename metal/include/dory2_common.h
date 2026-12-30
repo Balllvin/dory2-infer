@@ -588,6 +588,11 @@ typedef struct dory2_gen_stats {
     bool     router_used;       /* True when dynamic router ran for this turn */
     uint32_t router_pin_reason; /* dory2_router_pin_reason_t */
     double   router_ms;         /* Router evaluation latency in ms */
+    uint32_t sdl_mode;          /* dory2_sdl_mode_t (0=off, 1=hybrid_k2, 2=hybrid_k1) */
+    uint32_t sdl_deescalations; /* Mid-generation SDL de-escalations (0 or 1) */
+    uint32_t sdl_think_tokens;  /* Tokens generated up to & including </think> */
+    uint32_t sdl_answer_tokens; /* Tokens generated strictly after </think> */
+    uint64_t sdl_sum_k;         /* Sum of active K executed across generated tokens */
 } dory2_gen_stats_t;
 
 typedef struct dory2_backend_ops {
